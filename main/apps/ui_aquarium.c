@@ -11,8 +11,10 @@
  * 见工程根 LICENSE 与 NOTICE。
  *
  * 交互：
- *   点按       → 撒一把饵，鱼群追逐抢食
- *   长按 0.7s  → 切换画风（线条 / 像素 / 写实 / 霓虹）
+ *   晃一下      → 钓鱼动作（抛竿 / 提竿 / 收线，按当前阶段）
+ *   点按        → 在对应水平位置撒一把饵
+ *   长按 0.7s   → 切换画风（线条 / 像素 / 写实 / 霓虹）
+ *   上滑        → 呼出设置面板
  */
 
 #include "ui_aquarium.h"
@@ -27,6 +29,7 @@
 #include "esp_timer.h"
 #include "esp_heap_caps.h"
 #include "sdgoods_board.h"
+#include "sdgoods_hw_info.h"
 #include "aqua_scene.h"
 #include "aqua_panel.h"
 #include "aqua_fishing.h"
@@ -76,8 +79,177 @@ static volatile uint8_t s_req_rod;         /* 钓竿动作（合成点按会飘�
 static volatile uint8_t s_req_tier;        /* 钓鱼档位循环 0→1→2→3 */
 static volatile uint8_t s_req_catch;       /* 直接钓走 0 号鱼（自证"移缸 + 30s 归队"） */
 static volatile uint8_t s_req_wake;        /* 把等待归队的鱼立刻叫回来（跳过 30s 等待） */
+static volatile uint8_t s_req_imu;         /* 逐帧打印 IMU 模长（晃动阈值标定） */
 static bool        s_paused;             /* 控制中心等系统浮层盖在上面 */
 static bool        s_panel_was_open;
+static int64_t     s_tap_us;             /* 上一次屏幕点按（松手）时刻，用于抑制晃动误触发 */
+
+/* ------------------------------------------------------------------ 晃动检测
+ * 平台层只暴露 sdgoods_hw_gyro()：它读的是 QMI8658 从 0x3B 起的 6 字节，
+ * 也就是**加速度计** AX/AY/AZ（CTRL2=0x15 ⇒ 使能 + ±4g），驱动又按 64/32768 缩放。
+ * 真机实测（2026-12-11 静止平放）：模长 30.0~31.1、噪声 <0.5 ⇒ **1g ≈ 31 单位**。
+ *
+ * 判据只用「模长偏离基线」，不看单轴：把设备转个方向时重力只是换到另一个轴，
+ * 模长不变 ⇒ 单纯转动/倾斜不会误触发；真正"晃"才会改变模长。
+ * 单击屏幕的冲击只有 1~2 帧（采样 ~22Hz），窗口内要累计 3 帧才算晃 ⇒ 点按不误触。
+ */
+#define SHAKE_UNIT_G   31.0f                  /* 1g 对应的模长（真机标定） */
+#define SHAKE_DEV_TH   (0.29f * SHAKE_UNIT_G) /* 单帧偏离阈值 ≈0.29 g */
+#define SHAKE_PEAK_TH  (0.42f * SHAKE_UNIT_G) /* 窗口内至少一次 ≈0.42 g 的偏离 */
+#define SHAKE_HITS     3        /* 窗口内累计超阈值帧数 */
+#define SHAKE_WINDOW   0.40f    /* 计数窗口（秒） */
+#define SHAKE_COOL     0.70f    /* 触发后的冷却（秒），一次晃只算一下 */
+#define SHAKE_WARMUP   0.50f    /* 启动/恢复后先用这段时间把基线拉正（拿在手上开机也不会误判） */
+#define SHAKE_AFTER_TAP 0.30f   /* 刚点过屏幕的这段时间内不判晃动（防"点一下=喂食+钓鱼"） */
+
+typedef struct {
+    float   base;   /* 重力模长基线（慢跟踪） */
+    float   win;    /* 当前窗口已累计时长 */
+    float   peak;   /* 窗口内最大偏离 */
+    float   cool;   /* 冷却剩余 */
+    float   warm;   /* 基线预热已用时长 */
+    uint8_t hits;   /* 窗口内超阈值帧数 */
+    uint8_t init;   /* 已收到第一帧 */
+} shake_t;
+
+static shake_t s_shake;
+
+/* 纯函数：喂一帧加速度，返回 true = 判定为"晃了一下"。
+ * 抽成纯函数是为了能用固定样本自证（串口 w），不依赖真的去摇设备。 */
+static bool shake_update(shake_t *k, float x, float y, float z, float dt)
+{
+    const float m = sqrtf(x * x + y * y + z * z);
+
+    if (!k->init) {                 /* 第一帧只立基线 */
+        k->init = 1;
+        k->base = m;
+        k->warm = 0.0f;
+        return false;
+    }
+    if (k->warm < SHAKE_WARMUP) {   /* 预热：基线快速收敛，这段时间不判定 */
+        k->warm += dt;
+        k->base += (m - k->base) * 0.35f;
+        return false;
+    }
+
+    const float dev = fabsf(m - k->base);
+    k->base += (m - k->base) * 0.02f;   /* 慢跟踪：缓慢抬起/放下不改变判据 */
+
+    if (k->cool > 0.0f) {
+        k->cool -= dt;
+        k->win = 0.0f;
+        k->hits = 0;
+        k->peak = 0.0f;
+        return false;
+    }
+
+    k->win += dt;
+    if (k->win > SHAKE_WINDOW) {        /* 窗口到期就重新计数（够用，不必环形缓冲） */
+        k->win = dt;
+        k->hits = 0;
+        k->peak = 0.0f;
+    }
+    if (dev >= SHAKE_DEV_TH) {
+        if (k->hits < 255) {
+            k->hits++;
+        }
+        if (dev > k->peak) {
+            k->peak = dev;
+        }
+    }
+    if (k->hits >= SHAKE_HITS && k->peak >= SHAKE_PEAK_TH) {
+        k->cool = SHAKE_COOL;
+        k->win = 0.0f;
+        k->hits = 0;
+        k->peak = 0.0f;
+        return true;
+    }
+    return false;
+}
+
+/* 自证样本生成：按帧号给出加速度（dt=0.045 ⇒ 前 12 帧 = 基线预热期）。
+ * 标尺按真机实测取：静止模长 31（1g）、晃动 52→14 交替（±0.68g）、
+ * 点按冲击 = 单帧 52；倾斜 = 重力在 x/z 之间轮转、**模长恒为 31**（证明"转设备不触发"）。 */
+enum { SH_REST, SH_TILT, SH_TAP, SH_DOUBLE_TAP, SH_SHAKE, SH_REST_THEN_SHAKE, SH_TWICE,
+       SH_BOOT_MOVING };
+
+static void shake_sample(int mode, int f, float *x, float *y, float *z)
+{
+    static const float wob[] = { 31, 52, 14, 52, 14, 52, 14, 52, 14, 31 };
+    *x = 0.0f;
+    *y = 0.0f;
+    *z = 31.0f;
+    switch (mode) {
+    case SH_TILT: {
+        const float a = (float)f * 0.15f;
+        *x = 31.0f * sinf(a);
+        *z = 31.0f * cosf(a);
+        break;
+    }
+    case SH_TAP:
+        *z = (f == 14) ? 52.0f : 31.0f;
+        break;
+    case SH_DOUBLE_TAP:
+        *z = (f == 14 || f == 21) ? 52.0f : 31.0f;   /* 间隔 0.3s，同一窗口内 2 帧 */
+        break;
+    case SH_SHAKE:
+        *z = (f >= 14 && f < 24) ? wob[f - 14] : 31.0f;
+        break;
+    case SH_REST_THEN_SHAKE:
+        *z = (f >= 30 && f < 40) ? wob[f - 30] : 31.0f;
+        break;
+    case SH_TWICE:
+        *z = ((f >= 14 && f < 24) || (f >= 44 && f < 54)) ? wob[f % 10] : 31.0f;
+        break;
+    case SH_BOOT_MOVING:
+        *z = (f < 2) ? 52.0f : 31.0f;                /* 开机瞬间设备正在动 */
+        break;
+    default:
+        break;
+    }
+}
+
+/* 自证：固定样本 + 期望值手写（不从 shake_update 反推）。串口发 w 跑一遍。 */
+static void shake_selftest(void)
+{
+    const float dt = 0.045f;                     /* ≈22fps 的实际帧间隔 */
+    static const struct {
+        int mode;
+        int frames;
+        int want;
+        const char *what;
+    } cases[] = {
+        { SH_REST,            60, 0, "静止 2.7s" },
+        { SH_TILT,            60, 0, "转动设备（模长恒定）" },
+        { SH_TAP,             60, 0, "点一下屏幕（1 帧冲击）" },
+        { SH_DOUBLE_TAP,      60, 0, "0.3s 内点两下" },
+        { SH_SHAKE,           60, 1, "晃一下（0.45s）" },
+        { SH_REST_THEN_SHAKE, 60, 1, "静止一会儿后再晃" },
+        { SH_TWICE,           80, 2, "间隔 1.35s 晃两次" },
+        { SH_BOOT_MOVING,     60, 0, "开机瞬间设备在动（预热期不判定）" },
+    };
+    int pass = 0;
+    const int total = (int)(sizeof(cases) / sizeof(cases[0]));
+    for (int i = 0; i < total; i++) {
+        shake_t k;
+        memset(&k, 0, sizeof(k));
+        int trig = 0;
+        for (int f = 0; f < cases[i].frames; f++) {
+            float x, y, z;
+            shake_sample(cases[i].mode, f, &x, &y, &z);
+            if (shake_update(&k, x, y, z, dt)) {
+                trig++;
+            }
+        }
+        if (trig == cases[i].want) {
+            pass++;
+        } else {
+            ESP_LOGW(TAG, "shake case %d FAIL (%s): got %d want %d", i, cases[i].what,
+                     trig, cases[i].want);
+        }
+    }
+    ESP_LOGI(TAG, "shake selftest %d/%d", pass, total);
+}
 
 static void swipe_selftest(void);        /* 定义在 handle_touch 之前，串口 'g' 先用 */
 
@@ -120,6 +292,10 @@ void sdgoods_console_ext_cmd(char c)
         s_req_catch = 1;       /* 自证：立刻钓走 0 号鱼（不用等鱼咬钩） */
     } else if (c == 'v' || c == 'V') {
         s_req_wake = 1;        /* 自证：把归队倒计时清零，立刻验证游回来 */
+    } else if (c == 'w' || c == 'W') {
+        shake_selftest();      /* 晃动判定自证（纯函数，固定样本 7 条） */
+    } else if (c == 'i' || c == 'I') {
+        s_req_imu = 90;        /* 连打 90 帧 IMU（标定晃动阈值用） */
     } else if (c == 'q' || c == 'Q') {
         s_req_panel_close = 1;       /* 关面板：真实点击还没法合成，留个等效入口 */
     }
@@ -218,6 +394,17 @@ static void swipe_selftest(void)
     ESP_LOGI(TAG, "swipe selftest %d/%d", pass, total);
 }
 
+/* 晃一下 = 钓鱼键：按当前阶段抛竿 / 提竿 / 收线（上游本来就是"单键"语义） */
+static void on_shake(void)
+{
+    if (!aqua_fishing_active(&s_fishing)) {
+        ESP_LOGI(TAG, "shake ignored (fishing off)");
+        return;
+    }
+    aqua_fishing_press(&s_fishing, &s_scene);
+    ESP_LOGI(TAG, "shake -> %s", aqua_fishing_phase_name(s_fishing.phase));
+}
+
 static void handle_touch(int64_t now_us)
 {
     lv_indev_state_t st = sdgoods_touch_get_state();
@@ -258,10 +445,9 @@ static void handle_touch(int64_t now_us)
                 ESP_LOGI(TAG, "swipe up@release (%d,%d)->(%d,%d) %dms",
                          (int)s_press_pt.x, (int)s_press_pt.y, (int)p.x, (int)p.y,
                          (int)((now_us - s_press_us) / 1000));
-            } else if (aqua_fishing_active(&s_fishing)) {
-                /* 钓鱼模式下点按 = 抛竿 / 提竿 / 收线（和上游一样，钓鱼时投喂停用） */
-                aqua_fishing_press(&s_fishing, &s_scene);
             } else {
+                /* 点一下 = 喂鱼（钓鱼开着也照样喂：钓鱼改用"晃一下"触发） */
+                s_tap_us = now_us;
                 int n = aqua_scene_feed(&s_scene, s_press_pt.x, s_press_pt.y);
                 ESP_LOGI(TAG, "feed (%d,%d) -> %d", (int)s_press_pt.x, (int)s_press_pt.y, n);
             }
@@ -282,6 +468,8 @@ static void on_resume(void)
 {
     s_paused = false;
     s_pressed = false;                              /* 按住状态下被盖住，松手事件可能丢了 */
+    memset(&s_shake, 0, sizeof(s_shake));           /* 暂停期间没采样，基线/冷却都作废重来 */
+    s_tap_us = 0;
     s_last_frame_us = esp_timer_get_time();         /* 别让恢复后的第一帧 dt 跳几十秒 */
     s_fps_us = s_last_frame_us;
     s_frames = 0;
@@ -486,6 +674,27 @@ void ui_aquarium_poll(void)
     float dt = (float)dt_us / 1000000.0f;
     if (dt > 0.2f) {
         dt = 0.2f;
+    }
+
+    /* 晃动 = 钓鱼键。IMU 读不到（没有硬件 / 总线出错）就静默跳过，不影响画面。 */
+    {
+        int ix = 0, iy = 0, iz = 0;
+        if (sdgoods_hw_gyro(&ix, &iy, &iz)) {
+            const bool shake = shake_update(&s_shake, (float)ix, (float)iy, (float)iz, dt);
+            if (s_req_imu > 0) {
+                s_req_imu--;
+                ESP_LOGI(TAG, "imu x=%d y=%d z=%d m=%.1f base=%.1f hits=%d peak=%.1f",
+                         ix, iy, iz, sqrtf((float)(ix * ix + iy * iy + iz * iz)),
+                         s_shake.base, (int)s_shake.hits, s_shake.peak);
+            }
+            if (shake) {
+                if (s_tap_us && now - s_tap_us < (int64_t)(SHAKE_AFTER_TAP * 1000000.0f)) {
+                    ESP_LOGI(TAG, "shake suppressed (just tapped)");
+                } else {
+                    on_shake();
+                }
+            }
+        }
     }
 
     const float bx = s_scene.fish[0].x, by = s_scene.fish[0].y;
