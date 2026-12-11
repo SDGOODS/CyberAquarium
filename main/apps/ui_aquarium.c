@@ -80,6 +80,7 @@ static volatile uint8_t s_req_tier;        /* 钓鱼档位循环 0→1→2→3 *
 static volatile uint8_t s_req_catch;       /* 直接钓走 0 号鱼（自证"移缸 + 30s 归队"） */
 static volatile uint8_t s_req_wake;        /* 把等待归队的鱼立刻叫回来（跳过 30s 等待） */
 static volatile uint8_t s_req_imu;         /* 逐帧打印 IMU 模长（晃动阈值标定） */
+static float       s_dev_max;            /* 自上次探针以来见过的最猛一帧偏离（标定用） */
 static bool        s_paused;             /* 控制中心等系统浮层盖在上面 */
 static bool        s_panel_was_open;
 static int64_t     s_tap_us;             /* 上一次屏幕点按（松手）时刻，用于抑制晃动误触发 */
@@ -94,12 +95,19 @@ static int64_t     s_tap_us;             /* 上一次屏幕点按（松手）时
  * 单击屏幕的冲击只有 1~2 帧（采样 ~22Hz），窗口内要累计 3 帧才算晃 ⇒ 点按不误触。
  */
 /* 阈值都按「基线的比例」算，不写死单位：同一个 1g，实测模长会在 27~31 之间随
- * 摆放姿态/轴灵敏度变化（真机两种姿态分别读到 31 和 27），用比例才不会换个方向就变钝。 */
-#define SHAKE_DEV_G    0.45f    /* 单帧偏离 ≥0.45g（轻碰/挪动够不到） */
-#define SHAKE_PEAK_G   0.65f    /* 窗口内至少一次 ≥0.65g 的偏离（要真用力晃） */
+ * 摆放姿态/轴灵敏度变化（真机两种姿态分别读到 31 和 27），用比例才不会换个方向就变钝。
+ *
+ * ⚠️ 采样只有 ~22Hz（跟渲染帧同步），一次"甩"常常只有 2~4 个采样点 —— 所以判据是
+ * 「连续两帧超过 0.32g」或「单帧就超过 1g（很狠的一甩）」，不再要求"3 帧"：
+ * 3 帧 ≈150ms，短促的甩腕根本凑不满，实测会出现"甩了没反应"。
+ * 防误触靠的是**连续**（两次独立点按中间必然有落回，凑不出连续两帧）和停稳再武装。 */
+#define SHAKE_DEV_G    0.32f    /* 单帧偏离 ≥0.32g 才算开始晃 */
+#define SHAKE_PEAK_G   0.45f    /* 连续两帧时，峰值至少 ≥0.45g */
+#define SHAKE_SINGLE_G 1.00f    /* 单帧偏离 ≥1.0g（很狠的一下）直接算一次 */
+#define SHAKE_JERK_G   0.25f    /* 相邻两帧模长变化 ≥0.25g：真"甩"才有，慢慢转方向没有 */
+#define SHAKE_CONSEQ   2        /* 连续超阈值帧数 */
 #define SHAKE_QUIET_G  0.25f    /* "停下来了"：偏离回落到 0.25g 以内 */
-#define SHAKE_HITS     3        /* 窗口内累计超阈值帧数（≈0.14s 的持续晃动） */
-#define SHAKE_WINDOW   0.45f    /* 计数窗口（秒） */
+#define SHAKE_WINDOW   0.35f    /* 峰值窗口（秒） */
 #define SHAKE_COOL     0.45f    /* 两次触发的最短间隔（秒） */
 #define SHAKE_QUIET_T  0.25f    /* 连续安静这么久才允许下一次触发（一次晃只算一下） */
 #define SHAKE_WARMUP   0.50f    /* 启动/恢复后先用这段时间把基线拉正（拿在手上开机也不会误判） */
@@ -107,13 +115,15 @@ static int64_t     s_tap_us;             /* 上一次屏幕点按（松手）时
 
 typedef struct {
     float   base;   /* 重力模长基线（慢跟踪） */
-    float   win;    /* 当前窗口已累计时长 */
+    float   win;    /* 当前峰值窗口已累计时长 */
     float   peak;   /* 窗口内最大偏离 */
+    float   prev_m; /* 上一帧模长（算 jerk 用） */
+    float   jerk;   /* 窗口内最大帧间变化 */
     float   cool;   /* 两次触发的最短间隔剩余 */
     float   warm;   /* 基线预热已用时长 */
     float   quiet;  /* 触发后连续安静了多久 */
     float   last_peak; /* 上一次触发的峰值偏离（日志用，便于现场标定） */
-    uint8_t hits;   /* 窗口内超阈值帧数 */
+    uint8_t consec; /* 当前连续超阈值帧数 */
     uint8_t init;   /* 已收到第一帧 */
     uint8_t armed;  /* 1 = 允许触发；触发后要"停稳"才重新武装 */
 } shake_t;
@@ -133,6 +143,7 @@ static bool shake_update(shake_t *k, float x, float y, float z, float dt)
     if (!k->init) {                 /* 第一帧只立基线 */
         k->init = 1;
         k->base = m;
+        k->prev_m = m;
         k->warm = 0.0f;
         k->armed = 0;
         return false;
@@ -147,6 +158,8 @@ static bool shake_update(shake_t *k, float x, float y, float z, float dt)
     }
 
     const float dev = fabsf(m - k->base);
+    const float jerk = fabsf(m - k->prev_m);   /* 帧间变化：真"甩"才有，转方向是渐变的 */
+    k->prev_m = m;
     k->base += (m - k->base) * 0.02f;   /* 慢跟踪：缓慢抬起/放下不改变判据 */
     /* 基准 1g = 基线本身（缺省 31，兼容 IMU 还没稳定时） */
     const float g = (k->base > 10.0f) ? k->base : 31.0f;
@@ -163,8 +176,9 @@ static bool shake_update(shake_t *k, float x, float y, float z, float dt)
                 k->armed = 1;
                 k->quiet = 0.0f;
                 k->win = 0.0f;
-                k->hits = 0;
+                k->consec = 0;
                 k->peak = 0.0f;
+                k->jerk = 0.0f;
             }
         } else {
             k->quiet = 0.0f;
@@ -176,27 +190,42 @@ static bool shake_update(shake_t *k, float x, float y, float z, float dt)
     }
 
     k->win += dt;
-    if (k->win > SHAKE_WINDOW) {        /* 窗口到期就重新计数（够用，不必环形缓冲） */
+    if (k->win > SHAKE_WINDOW) {        /* 峰值窗口到期（不必环形缓冲） */
         k->win = dt;
-        k->hits = 0;
         k->peak = 0.0f;
+        k->jerk = 0.0f;
+    }
+    if (jerk > k->jerk) {
+        k->jerk = jerk;
     }
     if (dev >= SHAKE_DEV_G * g) {
-        if (k->hits < 255) {
-            k->hits++;
+        if (k->consec < 255) {
+            k->consec++;
         }
         if (dev > k->peak) {
             k->peak = dev;
         }
+    } else {
+        k->consec = 0;                  /* 中间落回一次就不算"连续" */
     }
-    if (k->hits >= SHAKE_HITS && k->peak >= SHAKE_PEAK_G * g) {
+
+    /* 三条门槛同时成立才算"甩"：
+     *   ① 连续两帧偏离够大（或单帧特别狠）；
+     *   ② 峰值够大；
+     *   ③ **帧间变化够剧烈** —— 慢慢把设备转个方向时 |a| 也会变（轴灵敏度误差），
+     *      但每帧只变一点点，靠这一条把它们挡在外面。 */
+    const bool sharp    = (k->jerk >= SHAKE_JERK_G * g);
+    const bool repeated = (k->consec >= SHAKE_CONSEQ) && (k->peak >= SHAKE_PEAK_G * g);
+    const bool single   = (k->consec >= 1) && (k->peak >= SHAKE_SINGLE_G * g);
+    if (sharp && (repeated || single)) {
         k->last_peak = k->peak / g;
         k->armed = 0;
         k->cool = SHAKE_COOL;
         k->quiet = 0.0f;
         k->win = 0.0f;
-        k->hits = 0;
+        k->consec = 0;
         k->peak = 0.0f;
+        k->jerk = 0.0f;
         return true;
     }
     return false;
@@ -205,9 +234,10 @@ static bool shake_update(shake_t *k, float x, float y, float z, float dt)
 /* 自证样本生成：按帧号给出加速度（dt=0.045 ⇒ 前 12 帧 = 基线预热期）。
  * 标尺按真机实测取：静止模长 31（1g）、用力晃 = 58→6 交替（±0.8~0.87g）、
  * 点按冲击 = 单帧 58；倾斜 = 重力在 x/z 之间轮转、**模长恒为 31**（证明"转设备不触发"）。
- * "轻碰一下"= 单帧 44（≈0.42g 偏离，达不到 0.5g 阈值）。 */
-enum { SH_REST, SH_TILT, SH_TAP, SH_NUDGE, SH_DOUBLE_TAP, SH_SHAKE, SH_LONG_SHAKE,
-       SH_PAUSE_SHAKE, SH_SHORT_GAP, SH_BOOT_MOVING };
+ * "轻碰一下"= 单帧 50（≈0.6g 偏离，够不到 1g 的单帧阈值）；"狠甩一下"= 单帧 65（≈1.1g）。
+ * 采样 ~22Hz，一次短促甩腕只有 2~3 个点 —— 样本也按这个密度给。 */
+enum { SH_REST, SH_TILT, SH_QUICK_FLIP, SH_TAP, SH_NUDGE, SH_FLICK, SH_DOUBLE_TAP, SH_SHAKE,
+       SH_LONG_SHAKE, SH_PAUSE_SHAKE, SH_SHORT_GAP, SH_BOOT_MOVING };
 
 static void shake_sample(int mode, int f, float *x, float *y, float *z)
 {
@@ -222,11 +252,17 @@ static void shake_sample(int mode, int f, float *x, float *y, float *z)
         *z = 31.0f * cosf(a);
         break;
     }
+    case SH_QUICK_FLIP:                             /* 0.3s 内把设备转个方向：模长渐变 31→20 */
+        *z = (f >= 14 && f < 21) ? (31.0f - 1.6f * (float)(f - 14)) : (f >= 21 ? 20.0f : 31.0f);
+        break;
     case SH_TAP:
         *z = (f == 14) ? 58.0f : 31.0f;
         break;
-    case SH_NUDGE:                                  /* 轻碰一下：两帧 55（单帧够强，但只有 2 帧） */
-        *z = (f == 14 || f == 15) ? 55.0f : 31.0f;
+    case SH_NUDGE:                                  /* 轻碰一下：单帧 50（0.6g，达不到单帧阈值） */
+        *z = (f == 14) ? 50.0f : 31.0f;
+        break;
+    case SH_FLICK:                                  /* 狠甩一下：单帧 65（1.1g，单帧就触发） */
+        *z = (f == 14) ? 65.0f : 31.0f;
         break;
     case SH_DOUBLE_TAP:
         *z = (f == 14 || f == 21) ? 58.0f : 31.0f;   /* 间隔 0.3s，同一窗口内 2 帧 */
@@ -263,8 +299,10 @@ static void shake_selftest(void)
     } cases[] = {
         { SH_REST,         60, 0, "静止 2.7s" },
         { SH_TILT,         60, 0, "转动设备（模长恒定）" },
-        { SH_NUDGE,        60, 0, "轻碰一下（2 帧，够强但不够久）" },
-        { SH_TAP,          60, 0, "点一下屏幕（1 帧冲击）" },
+        { SH_QUICK_FLIP,   60, 0, "快速转方向（模长渐变、无冲击）" },
+        { SH_NUDGE,        60, 0, "轻碰一下（单帧 0.6g）" },
+        { SH_FLICK,        60, 1, "狠甩一下（单帧 1.1g）→ 触发" },
+        { SH_TAP,          60, 0, "点一下屏幕（1 帧 0.87g）" },
         { SH_DOUBLE_TAP,   60, 0, "0.3s 内点两下" },
         { SH_SHAKE,        60, 1, "用力晃一下（0.9s）→ 只出一次" },
         { SH_LONG_SHAKE,   70, 1, "一直晃 1.35s → 仍只出一次" },
@@ -725,12 +763,27 @@ void ui_aquarium_poll(void)
     {
         int ix = 0, iy = 0, iz = 0;
         if (sdgoods_hw_gyro(&ix, &iy, &iz)) {
+            /* 本帧偏离（标定用）：'i' 探针会打印见过的最猛一帧，用来定阈值 */
+            {
+                const float m = sqrtf((float)(ix * ix + iy * iy + iz * iz));
+                const float g0 = (s_shake.base > 10.0f) ? s_shake.base : 31.0f;
+                const float dev = fabsf(m - g0);
+                if (dev > s_dev_max) {
+                    s_dev_max = dev;
+                }
+            }
             const bool shake = shake_update(&s_shake, (float)ix, (float)iy, (float)iz, dt);
             if (s_req_imu > 0) {
                 s_req_imu--;
-                ESP_LOGI(TAG, "imu x=%d y=%d z=%d m=%.1f base=%.1f hits=%d peak=%.1f armed=%d",
+                const float g1 = (s_shake.base > 10.0f) ? s_shake.base : 31.0f;
+                ESP_LOGI(TAG, "imu x=%d y=%d z=%d m=%.1f base=%.1f consec=%d peak=%.1f "
+                              "armed=%d max=%.2fg",
                          ix, iy, iz, sqrtf((float)(ix * ix + iy * iy + iz * iz)),
-                         s_shake.base, (int)s_shake.hits, s_shake.peak, (int)s_shake.armed);
+                         s_shake.base, (int)s_shake.consec, s_shake.peak, (int)s_shake.armed,
+                         s_dev_max / g1);
+                if (s_req_imu == 0) {
+                    s_dev_max = 0.0f;
+                }
             }
             if (shake) {
                 if (s_tap_us && now - s_tap_us < (int64_t)(SHAKE_AFTER_TAP * 1000000.0f)) {
