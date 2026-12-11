@@ -111,10 +111,10 @@ static int64_t     s_tap_us;             /* 上一次屏幕点按（松手）时
  * 「连续两帧超过 0.32g」或「单帧就超过 1g（很狠的一甩）」，不再要求"3 帧"：
  * 3 帧 ≈150ms，短促的甩腕根本凑不满，实测会出现"甩了没反应"。
  * 防误触靠的是**连续**（两次独立点按中间必然有落回，凑不出连续两帧）和停稳再武装。 */
-#define SHAKE_DEV_G    0.32f    /* 单帧偏离 ≥0.32g 才算开始晃 */
-#define SHAKE_PEAK_G   0.45f    /* 连续两帧时，峰值至少 ≥0.45g */
-#define SHAKE_SINGLE_G 1.00f    /* 单帧偏离 ≥1.0g（很狠的一下）直接算一次 */
-#define SHAKE_JERK_G   0.25f    /* 相邻两帧模长变化 ≥0.25g：真"甩"才有，慢慢转方向没有 */
+#define SHAKE_DEV_G    0.40f    /* 单帧偏离 ≥0.40g 才算"在晃"（抬手/走路够不到） */
+#define SHAKE_PEAK_G   0.70f    /* 连续两帧时，峰值至少 ≥0.70g（轻碰/微动够不到） */
+#define SHAKE_SINGLE_G 1.30f    /* 单帧偏离 ≥1.30g（很狠的一下）直接算一次 */
+#define SHAKE_JERK_G   0.40f    /* 相邻两帧模长变化 ≥0.40g：真"甩"才有，慢慢转方向没有 */
 #define SHAKE_CONSEQ   2        /* 连续超阈值帧数 */
 #define SHAKE_WINDOW   0.35f    /* 峰值窗口（秒） */
 #define SHAKE_LOW_G    0.12f    /* "手停住了"：偏离回落到 0.12g 以内 */
@@ -262,9 +262,9 @@ static bool shake_update(shake_t *k, float x, float y, float z, float dt)
  * 点按冲击 = 单帧 58；倾斜 = 重力在 x/z 之间轮转、**模长恒为 31**（证明"转设备不触发"）。
  * "轻碰一下"= 单帧 50（≈0.6g 偏离，够不到 1g 的单帧阈值）；"狠甩一下"= 单帧 65（≈1.1g）。
  * 采样 ~22Hz，一次短促甩腕只有 2~3 个点 —— 样本也按这个密度给。 */
-enum { SH_REST, SH_TILT, SH_QUICK_FLIP, SH_TAP, SH_NUDGE, SH_FLICK, SH_DOUBLE_TAP, SH_SHAKE,
-       SH_HARD_SHAKE, SH_LONG_SHAKE, SH_PAUSE_SHAKE, SH_QUICK_TWICE, SH_SHORT_GAP,
-       SH_BOOT_MOVING };
+enum { SH_REST, SH_TILT, SH_QUICK_FLIP, SH_TAP, SH_NUDGE, SH_LIGHT_MOVE, SH_FLICK,
+       SH_DOUBLE_TAP, SH_SHAKE, SH_HARD_SHAKE, SH_LONG_SHAKE, SH_PAUSE_SHAKE,
+       SH_QUICK_TWICE, SH_SHORT_GAP, SH_BOOT_MOVING };
 
 static void shake_sample(int mode, int f, float *x, float *y, float *z)
 {
@@ -286,11 +286,16 @@ static void shake_sample(int mode, int f, float *x, float *y, float *z)
     case SH_TAP:
         *z = (f == 14) ? 58.0f : 31.0f;
         break;
-    case SH_NUDGE:                                  /* 轻碰一下：单帧 50（0.6g，达不到单帧阈值） */
+    case SH_NUDGE:                                  /* 轻碰一下：单帧 50（0.61g，不够两帧也不够狠） */
         *z = (f == 14) ? 50.0f : 31.0f;
         break;
-    case SH_FLICK:                                  /* 狠甩一下：单帧 65（1.1g，单帧就触发） */
-        *z = (f == 14) ? 65.0f : 31.0f;
+    case SH_LIGHT_MOVE:
+        /* "轻轻动一下"：连续 4 帧 0.61g —— 有持续、但不猛。抬手腕/挪设备就是这种，
+         * 必须挡住（否则用户会觉得稍微一动就下杆）。 */
+        *z = (f >= 14 && f < 18) ? 50.0f : 31.0f;
+        break;
+    case SH_FLICK:                                  /* 狠甩一下：单帧 75（1.42g，单帧就触发） */
+        *z = (f == 14) ? 75.0f : 31.0f;
         break;
     case SH_DOUBLE_TAP:
         *z = (f == 14 || f == 21) ? 58.0f : 31.0f;   /* 间隔 0.3s，同一窗口内 2 帧 */
@@ -340,8 +345,9 @@ static void shake_selftest(void)
         { SH_REST,         60, 0, "静止 2.7s" },
         { SH_TILT,         60, 0, "转动设备（模长恒定）" },
         { SH_QUICK_FLIP,   60, 0, "快速转方向（模长渐变、无冲击）" },
-        { SH_NUDGE,        60, 0, "轻碰一下（单帧 0.6g）" },
-        { SH_FLICK,        60, 1, "狠甩一下（单帧 1.1g）→ 触发" },
+        { SH_NUDGE,        60, 0, "轻碰一下（单帧 0.61g）" },
+        { SH_LIGHT_MOVE,   60, 0, "轻轻动一下（连续 4 帧 0.61g）" },
+        { SH_FLICK,        60, 1, "狠甩一下（单帧 1.42g）→ 触发" },
         { SH_TAP,          60, 0, "点一下屏幕（1 帧 0.87g）" },
         { SH_DOUBLE_TAP,   60, 0, "0.3s 内点两下" },
         { SH_SHAKE,        60, 1, "用力晃一下（0.9s）→ 只出一次" },
