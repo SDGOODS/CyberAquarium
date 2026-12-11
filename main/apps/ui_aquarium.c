@@ -1,0 +1,472 @@
+/*
+ * 赛博鱼缸（Cyber Aquarium）—— 谷仓次元屏移植版
+ * https://github.com/SDGOODS/CyberAquarium
+ *
+ * Copyright (c) 2026 深圳希德创新网络有限公司 (SDGOODS)
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ *
+ * 玩法与美术移植自 clocteck/holocubic-apps 的 CyberAquarium（GPL-3.0）：
+ *   https://github.com/clocteck/holocubic-apps
+ * 本文件中移植/改编自上游的部分按 GPL-3.0 使用；上游版权与素材授权
+ * 见工程根 LICENSE 与 NOTICE。
+ *
+ * 交互：
+ *   点按       → 撒一把饵，鱼群追逐抢食
+ *   长按 0.7s  → 切换画风（线条 / 像素 / 写实 / 霓虹）
+ */
+
+#include "ui_aquarium.h"
+
+#include <stdio.h>
+#include <string.h>
+#include <math.h>
+#include <stdbool.h>
+
+#include "lvgl.h"
+#include "esp_log.h"
+#include "esp_timer.h"
+#include "esp_heap_caps.h"
+#include "sdgoods_board.h"
+#include "aqua_scene.h"
+#include "aqua_panel.h"
+
+LV_FONT_DECLARE(si_yuan_black_icon_16);
+
+static const char *TAG = "aquarium";
+
+#define FRAME_MS       33      /* 帧间隔下限（≠实际帧率）：整屏 flush 路径实测 ~29ms，
+                                * 加绘制 16ms ⇒ 真实节奏 ~45ms/22fps，平台结构上限 */
+#define LONG_PRESS_MS  700
+#define TAP_MOVE_MAX   26      /* 圆屏边缘触摸会飘几像素，容差留大一点 */
+/* 上滑呼面板：底部区起手最省力，所以阈值小、区域大；
+ * 其它位置要一个明确的长上滑，避免和投喂点按/滑手混淆。
+ * 阈值定得低是因为圆屏下沿的触摸在边缘附近会丢几帧（抬指前只采样到 20~30px）。 */
+#define SWIPE_UP_ZONE  120     /* 底部多少像素内起手算「底部区」 */
+#define SWIPE_UP_DY    28      /* 底部区内的上滑阈值 */
+#define SWIPE_UP_ANY   64      /* 屏幕其它位置的上滑阈值 */
+
+static lv_obj_t   *s_scr;
+static lv_obj_t   *s_canvas;
+static lv_obj_t   *s_toast;
+static uint16_t   *s_fb;          /* 360x360 RGB565，PSRAM */
+static aqua_scene_t s_scene;
+static bool        s_ready;
+
+static int64_t     s_last_frame_us;
+static int64_t     s_press_us;
+static lv_point_t  s_press_pt;
+static bool        s_pressed;
+static bool        s_long_done;
+static int64_t     s_toast_until_us;
+static uint32_t    s_frames;
+static int64_t     s_fps_us;
+static volatile uint8_t s_req_next_style;
+static volatile uint8_t s_req_feed;      /* 1=按下 2=松手 0=空闲 */
+static volatile uint8_t s_req_cc;        /* 打开控制中心（验证浮层暂停） */
+static volatile uint8_t s_req_panel;     /* 打开选鱼面板（触摸手势的调试替身） */
+static volatile uint8_t s_req_setup;     /* 面板切到 SETUP 页 */
+static volatile uint8_t s_req_test;      /* 轮换鱼数量（验证 参数→场景 链路） */
+static volatile uint8_t s_req_probe;     /* 逐帧打印 0 号鱼位移 + 帧间隔（平滑度自证） */
+static volatile uint8_t s_req_kind_off;  /* 取消选中缸里第一种鱼（模拟点格子关掉） */
+static volatile uint8_t s_req_kind_all;  /* 全部物种重新选中 */
+static volatile uint8_t s_req_panel_close; /* 关掉选鱼面板（截屏/调试用） */
+static bool        s_paused;             /* 控制中心等系统浮层盖在上面 */
+static bool        s_panel_was_open;
+
+static void swipe_selftest(void);        /* 定义在 handle_touch 之前，串口 'g' 先用 */
+
+/* ------------------------------------------------------------------ 串口调试
+ * 覆盖平台的弱符号：
+ *   'n' = 切下一种画风
+ *   'f' = 在画面中央合成一次点按（验证投喂链路）
+ * 触摸长按也能切画风，但截屏脚本没法"长按"，这两条命令让四种画风和投喂都能离屏核验。
+ * 回调只置标志，真正的动作在 poll（LVGL 线程）里做。
+ */
+void sdgoods_console_ext_cmd(char c)
+{
+    if (c == 'n' || c == 'N') {
+        s_req_next_style = 1;
+    } else if (c == 'f' || c == 'F') {
+        s_req_feed = 1;
+    } else if (c == 'c' || c == 'C') {
+        s_req_cc = 1;
+    } else if (c == 'p' || c == 'P') {
+        s_req_panel = 1;
+    } else if (c == 'o' || c == 'O') {
+        s_req_setup = 1;
+    } else if (c == 't' || c == 'T') {
+        s_req_test = 1;
+    } else if (c == 'k' || c == 'K') {
+        s_req_probe = 60;      /* 连续打印 60 帧后自停 */
+    } else if (c == 'y' || c == 'Y') {
+        s_req_kind_off = 1;
+    } else if (c == 'u' || c == 'U') {
+        s_req_kind_all = 1;
+    } else if (c == 'g' || c == 'G') {
+        swipe_selftest();      /* 纯函数自证，不碰 LVGL，直接在 console 任务里跑 */
+    } else if (c == 'h' || c == 'H') {
+        aqua_panel_hit_selftest();   /* 网格热区换算 + 三块热区边界 */
+    } else if (c == 'q' || c == 'Q') {
+        s_req_panel_close = 1;       /* 关面板：真实点击还没法合成，留个等效入口 */
+    }
+}
+/* ------------------------------------------------------------------ 工具 */
+
+static void show_toast(const char *text, int ms)
+{
+    if (!s_toast) {
+        return;
+    }
+    lv_label_set_text(s_toast, text);
+    lv_obj_clear_flag(s_toast, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_align(s_toast, LV_ALIGN_TOP_MID, 0, 42);
+    s_toast_until_us = esp_timer_get_time() + (int64_t)ms * 1000;
+}
+
+static void enter_style(aqua_style_t st)
+{
+    if (!aqua_scene_init(&s_scene, st)) {
+        show_toast("ASSET ERR", 4000);
+        return;
+    }
+    aqua_panel_rebuild();     /* 面板按新画风的物种表重铺 */
+    show_toast(aqua_style_name_en(st), 1400);
+    ESP_LOGI(TAG, "style -> %s", aqua_style_name_en(st));
+}
+
+/* 面板改了参数：立即生效（重排鱼群 + 重画背景） */
+static void on_params_changed(void)
+{
+    aqua_scene_apply(&s_scene);
+}
+
+/* ------------------------------------------------------------------ 手势 */
+
+/* 上滑判定的纯函数：不读触摸、不碰 LVGL，便于用固定样本自证（串口 g）。
+ * 规则：
+ *   ① 必须向上（dy < 0），且竖向分量大于横向 —— 底部区左右抖一下不该开面板；
+ *   ② 起点在底部 SWIPE_UP_ZONE 内 → 只要 28px；
+ *   ③ 其它位置要 64px（明确的长上滑）。 */
+static bool swipe_up_hit(int x0, int y0, int x, int y)
+{
+    const int dx = x - x0;
+    const int dy = y - y0;
+    if (dy >= 0 || -dy <= (dx < 0 ? -dx : dx)) {
+        return false;
+    }
+    const int need = (y0 > AQUA_H - SWIPE_UP_ZONE) ? SWIPE_UP_DY : SWIPE_UP_ANY;
+    return dy <= -need;
+}
+
+/* 自证：样本的期望值按上面三条规则手写，不从 swipe_up_hit 反推。
+ * 串口发 g 跑一遍，任何一条不符就 print_mismatch 并计数。 */
+static void swipe_selftest(void)
+{
+    static const struct {
+        int x0, y0, x, y;
+        int want;
+        const char *what;
+    } cases[] = {
+        { 180, 300, 180, 272, 1, "bottom 28px up" },
+        { 180, 300, 180, 270, 1, "bottom 30px up" },
+        { 180, 300, 150, 292, 0, "bottom 8px up-left" },
+        { 180, 300, 240, 270, 0, "bottom 30 up but 60 sideways" },
+        { 180, 300, 180, 320, 0, "bottom swipes down" },
+        { 180, 300, 180, 300, 0, "bottom tap" },
+        { 180, 180, 180, 130, 0, "middle 50px up (below 64)" },
+        { 180, 180, 180, 100, 1, "middle 80px up" },
+        /* 底部区是 y > 240；从 230 起手已经出了区，同样的 30px 就不该算数 */
+        { 120, 230, 120, 200, 0, "just above zone, 30px up" },
+        { 120, 250, 120, 222, 1, "first row inside zone, 28px up" },
+        { 300, 330, 280, 300, 1, "bottom-right edge 30px up" },
+    };
+    int pass = 0;
+    const int total = (int)(sizeof(cases) / sizeof(cases[0]));
+    for (int i = 0; i < total; i++) {
+        const int got = swipe_up_hit(cases[i].x0, cases[i].y0, cases[i].x, cases[i].y) ? 1 : 0;
+        if (got == cases[i].want) {
+            pass++;
+        } else {
+            ESP_LOGW(TAG, "swipe case %d FAIL (%s): got %d want %d", i, cases[i].what,
+                     got, cases[i].want);
+        }
+    }
+    ESP_LOGI(TAG, "swipe selftest %d/%d", pass, total);
+}
+
+static void handle_touch(int64_t now_us)
+{
+    lv_indev_state_t st = sdgoods_touch_get_state();
+    lv_point_t p = { 0, 0 };
+    sdgoods_touch_get_point(&p);
+
+    if (st == LV_INDEV_STATE_PRESSED) {
+        if (!s_pressed) {
+            s_pressed = true;
+            s_press_us = now_us;
+            s_press_pt = p;
+            s_long_done = false;
+        } else if (!s_long_done) {
+            int dx = p.x - s_press_pt.x;
+            int dy = p.y - s_press_pt.y;
+            if (swipe_up_hit(s_press_pt.x, s_press_pt.y, p.x, p.y)) {
+                /* 上滑：呼出选鱼面板（平台把底部这一划留给“关菜单”，单应用里没菜单可关） */
+                s_long_done = true;
+                aqua_panel_open();
+                ESP_LOGI(TAG, "swipe up (%d,%d)->(%d,%d)", (int)s_press_pt.x,
+                         (int)s_press_pt.y, (int)p.x, (int)p.y);
+            } else if (dx * dx + dy * dy > TAP_MOVE_MAX * TAP_MOVE_MAX) {
+                /* 移动了就不算长按（避免滑动时误切画风） */
+                s_long_done = true;
+            } else if (now_us - s_press_us >= LONG_PRESS_MS * 1000LL) {
+                s_long_done = true;
+                aqua_style_t next = (aqua_style_t)(((int)s_scene.style + 1) % AQUA_STYLES);
+                enter_style(next);
+            }
+        }
+    } else if (s_pressed) {
+        s_pressed = false;
+        if (!s_long_done && now_us - s_press_us < LONG_PRESS_MS * 1000LL) {
+            /* 快速上滑：22fps 采样可能只在最后一帧抓到不足阈值的位移，
+             * 所以松手时用「起点 → 松手点」再判一次，否则快滑会被当成投喂。 */
+            if (swipe_up_hit(s_press_pt.x, s_press_pt.y, p.x, p.y)) {
+                aqua_panel_open();
+                ESP_LOGI(TAG, "swipe up@release (%d,%d)->(%d,%d) %dms",
+                         (int)s_press_pt.x, (int)s_press_pt.y, (int)p.x, (int)p.y,
+                         (int)((now_us - s_press_us) / 1000));
+            } else {
+                int n = aqua_scene_feed(&s_scene, s_press_pt.x, s_press_pt.y);
+                ESP_LOGI(TAG, "feed (%d,%d) -> %d", (int)s_press_pt.x, (int)s_press_pt.y, n);
+            }
+        }
+    }
+}
+
+/* ------------------------------------------------------------------ 生命周期 */
+
+/* 控制中心打开时暂停：不止是省 CPU —— 浮层上的点按同样会进触摸缓存，
+ * 不暂停的话用户在控制中心里点音量键，鱼缸会跟着撒一把饵。 */
+static void on_pause(void)
+{
+    s_paused = true;
+}
+
+static void on_resume(void)
+{
+    s_paused = false;
+    s_pressed = false;                              /* 按住状态下被盖住，松手事件可能丢了 */
+    s_last_frame_us = esp_timer_get_time();         /* 别让恢复后的第一帧 dt 跳几十秒 */
+    s_fps_us = s_last_frame_us;
+    s_frames = 0;
+}
+
+static void on_menu_exit(void)
+{
+    s_scr = NULL;
+    ESP_LOGI(TAG, "exit");
+}
+
+void ui_aquarium_start(void)
+{
+    if (s_scr) {
+        lv_scr_load(s_scr);
+        return;
+    }
+
+    s_scr = lv_obj_create(NULL);
+    lv_obj_set_style_bg_color(s_scr, lv_color_black(), 0);
+    lv_obj_set_style_bg_opa(s_scr, LV_OPA_COVER, 0);
+    lv_obj_clear_flag(s_scr, LV_OBJ_FLAG_SCROLLABLE);
+
+    if (!s_fb) {
+        s_fb = heap_caps_malloc((size_t)AQUA_PIXELS * 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (!s_fb) {
+            s_fb = heap_caps_malloc((size_t)AQUA_PIXELS * 2, MALLOC_CAP_8BIT);
+        }
+    }
+    if (!s_fb) {
+        lv_obj_t *lbl = lv_label_create(s_scr);
+        lv_label_set_text(lbl, "NO PSRAM");
+        lv_obj_center(lbl);
+        lv_scr_load(s_scr);
+        ESP_LOGE(TAG, "画布分配失败");
+        return;
+    }
+    /* 首帧前先铺黑，避免 canvas 首次绘制读到随机内存 */
+    memset(s_fb, 0, (size_t)AQUA_PIXELS * 2);
+
+    s_canvas = lv_canvas_create(s_scr);
+    lv_canvas_set_buffer(s_canvas, s_fb, AQUA_W, AQUA_H, LV_IMG_CF_TRUE_COLOR);
+    lv_obj_set_pos(s_canvas, 0, 0);
+    lv_obj_clear_flag(s_canvas, LV_OBJ_FLAG_SCROLLABLE);
+
+    s_toast = lv_label_create(s_scr);
+    lv_label_set_text(s_toast, "");
+    lv_obj_set_style_text_font(s_toast, &si_yuan_black_icon_16, 0);
+    lv_obj_set_style_text_color(s_toast, lv_color_white(), 0);
+    lv_obj_set_style_text_letter_space(s_toast, 1, 0);
+    lv_obj_add_flag(s_toast, LV_OBJ_FLAG_HIDDEN);
+
+    lv_scr_load(s_scr);
+
+    /* 先挂 shell 再初始化场景：解包 6MB 资源要几十毫秒，
+     * 期间屏上已经是本应用的黑底，不会闪到别的页面 */
+    sdgoods_app_shell_bind(s_scr);
+    sdgoods_app_shell_set_exit_cb(on_menu_exit);
+    sdgoods_app_shell_set_pause_cb(on_pause);
+    sdgoods_app_shell_set_resume_cb(on_resume);
+
+    s_ready = aqua_scene_init(&s_scene, AQUA_NEON);
+    if (!s_ready) {
+        show_toast("ASSET ERR", 5000);
+    }
+
+    /* 面板最后建：保证它压在 canvas 之上 */
+    aqua_panel_init(s_scr, &s_scene, on_params_changed);
+
+    s_last_frame_us = esp_timer_get_time();
+    s_fps_us = s_last_frame_us;
+    ESP_LOGI(TAG, "start, ready=%d", (int)s_ready);
+}
+
+void ui_aquarium_poll(void)
+{
+    if (!s_scr || !s_fb) {
+        return;
+    }
+    if (s_paused) {
+        return;   /* 控制中心盖着：不读触摸、不推进、不推屏 */
+    }
+    if (s_req_panel) {
+        s_req_panel = 0;
+        aqua_panel_open();
+    }
+    if (s_req_panel_close) {
+        s_req_panel_close = 0;
+        aqua_panel_close();
+    }
+    if (s_req_setup) {
+        s_req_setup = 0;
+        aqua_panel_open();             /* open 会先落到 FISH 页 */
+        aqua_panel_show_setup(true);   /* 再切到 SETUP */
+    }
+    if (s_req_test) {
+        s_req_test = 0;
+        /* 条数下限 = 选中的种类数（和面板、场景同一规则），在 [floor, AQUA_MAX_FISH] 里循环 */
+        const int kn = aqua_style_kind_count(s_scene.style);
+        int floor = 0;
+        for (int i = 0; i < kn; i++) {
+            floor += s_scene.params.on[i] ? 1 : 0;
+        }
+        if (floor < 1) {
+            floor = 1;
+        }
+        int c = s_scene.params.count + 1;
+        if (c > AQUA_MAX_FISH || c < floor) {
+            c = floor;
+        }
+        s_scene.params.count = (uint8_t)c;
+        aqua_scene_apply(&s_scene);
+        aqua_params_save(s_scene.style, &s_scene.params);
+        aqua_panel_rebuild();
+        ESP_LOGI(TAG, "test: count=%d floor=%d", s_scene.params.count, floor);
+    }
+    if (aqua_panel_is_open()) {
+        /* 面板是纯 LVGL 界面，触摸交给它；这里只把时间基准跟上，
+         * 免得关面板后第一帧 dt 跳一大截、鱼瞬移 */
+        s_panel_was_open = true;
+        s_last_frame_us = esp_timer_get_time();
+        return;
+    }
+    if (s_panel_was_open) {
+        /* 刚关面板：点 X 的那一下还留在触摸缓存里，清掉，别让它变成一次投喂 */
+        s_panel_was_open = false;
+        s_pressed = false;
+        s_last_frame_us = esp_timer_get_time();
+    }
+
+    const int64_t now = esp_timer_get_time();
+    handle_touch(now);
+
+    if (s_req_next_style) {
+        s_req_next_style = 0;
+        enter_style((aqua_style_t)(((int)s_scene.style + 1) % AQUA_STYLES));
+    }
+    if (s_req_cc) {
+        s_req_cc = 0;
+        sdgoods_cc_open();      /* 平台会回调 on_pause，pid 循环随之停住 */
+    }
+    /* 串口 'f'：直接调场景投喂。
+     * 不走 sdgoods_touch_synth_report —— 真实触摸驱动每 ~10ms 会把轮询缓存
+     * 写回真实坐标，合成点会被覆盖掉（实测记录的落点是上一次真实触摸）。 */
+    if (s_req_feed) {
+        s_req_feed = 0;
+        ESP_LOGI(TAG, "feed(debug) -> %d", aqua_scene_feed(&s_scene, 180, 200));
+    }
+
+    if (s_toast_until_us && now > s_toast_until_us) {
+        lv_obj_add_flag(s_toast, LV_OBJ_FLAG_HIDDEN);
+        s_toast_until_us = 0;
+    }
+
+    if (!s_ready) {
+        return;
+    }
+
+    const int64_t dt_us = now - s_last_frame_us;
+    if (dt_us < (int64_t)FRAME_MS * 1000) {
+        return;   /* 还没到下一帧 */
+    }
+    s_last_frame_us = now;
+
+    float dt = (float)dt_us / 1000000.0f;
+    if (dt > 0.2f) {
+        dt = 0.2f;
+    }
+
+    const float bx = s_scene.fish[0].x, by = s_scene.fish[0].y;
+    const int64_t t_draw = esp_timer_get_time();
+    aqua_scene_step(&s_scene, dt);
+    aqua_scene_draw(&s_scene, s_fb);
+    lv_obj_invalidate(s_canvas);
+    if (s_req_kind_off) {
+        /* 和面板点格子走完全相同的路径：改 on[] → apply（就地换鱼）→ 落盘 */
+        s_req_kind_off = 0;
+        const int k = s_scene.nfish > 0 ? s_scene.fish[0].kind : 0;
+        if (k >= 0 && k < AQUA_MAX_KINDS) {
+            s_scene.params.on[k] = 0;
+            aqua_scene_apply(&s_scene);
+            aqua_params_save(s_scene.style, &s_scene.params);
+            aqua_panel_rebuild();
+            ESP_LOGI(TAG, "kind_off %d", k);
+        }
+    }
+    if (s_req_kind_all) {
+        s_req_kind_all = 0;
+        const int kn = aqua_style_kind_count(s_scene.style);
+        for (int i = 0; i < kn; i++) {
+            s_scene.params.on[i] = 1;
+        }
+        s_scene.params.count = (uint8_t)kn;
+        aqua_scene_apply(&s_scene);
+        aqua_params_save(s_scene.style, &s_scene.params);
+        aqua_panel_rebuild();
+        ESP_LOGI(TAG, "kind_all %d", kn);
+    }
+
+    if (s_req_probe) {
+        s_req_probe--;
+        ESP_LOGI(TAG, "k dt=%d draw=%d dx=%.2f dy=%.2f x=%.1f v=%.1f p=%d",
+                 (int)(dt_us / 1000), (int)((esp_timer_get_time() - t_draw) / 1000),
+                 s_scene.fish[0].x - bx, s_scene.fish[0].y - by,
+                 s_scene.fish[0].x, s_scene.fish[0].vx, (int)s_scene.fish[0].pose);
+    }
+
+    /* 每 5 秒报一次实际帧率（串口一行 ~4ms，不影响观感） */
+    s_frames++;
+    if (now - s_fps_us > 5000000LL) {
+        ESP_LOGI(TAG, "fps %.1f", (float)s_frames * 1000000.0f / (float)(now - s_fps_us));
+        s_frames = 0;
+        s_fps_us = now;
+    }
+}
