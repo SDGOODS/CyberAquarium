@@ -93,12 +93,15 @@ static int64_t     s_tap_us;             /* 上一次屏幕点按（松手）时
  * 模长不变 ⇒ 单纯转动/倾斜不会误触发；真正"晃"才会改变模长。
  * 单击屏幕的冲击只有 1~2 帧（采样 ~22Hz），窗口内要累计 3 帧才算晃 ⇒ 点按不误触。
  */
-#define SHAKE_UNIT_G   31.0f                  /* 1g 对应的模长（真机标定） */
-#define SHAKE_DEV_TH   (0.29f * SHAKE_UNIT_G) /* 单帧偏离阈值 ≈0.29 g */
-#define SHAKE_PEAK_TH  (0.42f * SHAKE_UNIT_G) /* 窗口内至少一次 ≈0.42 g 的偏离 */
-#define SHAKE_HITS     3        /* 窗口内累计超阈值帧数 */
-#define SHAKE_WINDOW   0.40f    /* 计数窗口（秒） */
-#define SHAKE_COOL     0.70f    /* 触发后的冷却（秒），一次晃只算一下 */
+/* 阈值都按「基线的比例」算，不写死单位：同一个 1g，实测模长会在 27~31 之间随
+ * 摆放姿态/轴灵敏度变化（真机两种姿态分别读到 31 和 27），用比例才不会换个方向就变钝。 */
+#define SHAKE_DEV_G    0.45f    /* 单帧偏离 ≥0.45g（轻碰/挪动够不到） */
+#define SHAKE_PEAK_G   0.65f    /* 窗口内至少一次 ≥0.65g 的偏离（要真用力晃） */
+#define SHAKE_QUIET_G  0.25f    /* "停下来了"：偏离回落到 0.25g 以内 */
+#define SHAKE_HITS     3        /* 窗口内累计超阈值帧数（≈0.14s 的持续晃动） */
+#define SHAKE_WINDOW   0.45f    /* 计数窗口（秒） */
+#define SHAKE_COOL     0.45f    /* 两次触发的最短间隔（秒） */
+#define SHAKE_QUIET_T  0.25f    /* 连续安静这么久才允许下一次触发（一次晃只算一下） */
 #define SHAKE_WARMUP   0.50f    /* 启动/恢复后先用这段时间把基线拉正（拿在手上开机也不会误判） */
 #define SHAKE_AFTER_TAP 0.30f   /* 刚点过屏幕的这段时间内不判晃动（防"点一下=喂食+钓鱼"） */
 
@@ -106,16 +109,23 @@ typedef struct {
     float   base;   /* 重力模长基线（慢跟踪） */
     float   win;    /* 当前窗口已累计时长 */
     float   peak;   /* 窗口内最大偏离 */
-    float   cool;   /* 冷却剩余 */
+    float   cool;   /* 两次触发的最短间隔剩余 */
     float   warm;   /* 基线预热已用时长 */
+    float   quiet;  /* 触发后连续安静了多久 */
+    float   last_peak; /* 上一次触发的峰值偏离（日志用，便于现场标定） */
     uint8_t hits;   /* 窗口内超阈值帧数 */
     uint8_t init;   /* 已收到第一帧 */
+    uint8_t armed;  /* 1 = 允许触发；触发后要"停稳"才重新武装 */
 } shake_t;
 
 static shake_t s_shake;
 
-/* 纯函数：喂一帧加速度，返回 true = 判定为"晃了一下"。
- * 抽成纯函数是为了能用固定样本自证（串口 w），不依赖真的去摇设备。 */
+/* 纯函数：喂一帧加速度，返回 true = 判定为"用力晃了一下"。
+ * 抽成纯函数是为了能用固定样本自证（串口 w），不依赖真的去摇设备。
+ *
+ * 关键：一次**连续**晃动只出一次 true —— 触发后必须等设备"停稳"
+ * （偏离回落到 0.25g 以内并持续 0.25s）才重新武装。否则一下挥动持续 1s，
+ * 会在 0.7s 后又触发一次：刚抛竿就自己收杆，正是这个原因。 */
 static bool shake_update(shake_t *k, float x, float y, float z, float dt)
 {
     const float m = sqrtf(x * x + y * y + z * z);
@@ -124,22 +134,44 @@ static bool shake_update(shake_t *k, float x, float y, float z, float dt)
         k->init = 1;
         k->base = m;
         k->warm = 0.0f;
+        k->armed = 0;
         return false;
     }
     if (k->warm < SHAKE_WARMUP) {   /* 预热：基线快速收敛，这段时间不判定 */
         k->warm += dt;
         k->base += (m - k->base) * 0.35f;
+        if (k->warm >= SHAKE_WARMUP) {
+            k->armed = 1;
+        }
         return false;
     }
 
     const float dev = fabsf(m - k->base);
     k->base += (m - k->base) * 0.02f;   /* 慢跟踪：缓慢抬起/放下不改变判据 */
+    /* 基准 1g = 基线本身（缺省 31，兼容 IMU 还没稳定时） */
+    const float g = (k->base > 10.0f) ? k->base : 31.0f;
 
     if (k->cool > 0.0f) {
         k->cool -= dt;
-        k->win = 0.0f;
-        k->hits = 0;
-        k->peak = 0.0f;
+    }
+
+    if (!k->armed) {
+        /* 重新武装 = 设备已经停稳：偏离小 + 持续够久 + 过了最短间隔 */
+        if (dev < SHAKE_QUIET_G * g) {
+            k->quiet += dt;
+            if (k->quiet >= SHAKE_QUIET_T && k->cool <= 0.0f) {
+                k->armed = 1;
+                k->quiet = 0.0f;
+                k->win = 0.0f;
+                k->hits = 0;
+                k->peak = 0.0f;
+            }
+        } else {
+            k->quiet = 0.0f;
+        }
+        return false;
+    }
+    if (k->cool > 0.0f) {           /* 还在最短间隔里（理论上与 armed 互斥，兜底） */
         return false;
     }
 
@@ -149,7 +181,7 @@ static bool shake_update(shake_t *k, float x, float y, float z, float dt)
         k->hits = 0;
         k->peak = 0.0f;
     }
-    if (dev >= SHAKE_DEV_TH) {
+    if (dev >= SHAKE_DEV_G * g) {
         if (k->hits < 255) {
             k->hits++;
         }
@@ -157,8 +189,11 @@ static bool shake_update(shake_t *k, float x, float y, float z, float dt)
             k->peak = dev;
         }
     }
-    if (k->hits >= SHAKE_HITS && k->peak >= SHAKE_PEAK_TH) {
+    if (k->hits >= SHAKE_HITS && k->peak >= SHAKE_PEAK_G * g) {
+        k->last_peak = k->peak / g;
+        k->armed = 0;
         k->cool = SHAKE_COOL;
+        k->quiet = 0.0f;
         k->win = 0.0f;
         k->hits = 0;
         k->peak = 0.0f;
@@ -168,14 +203,15 @@ static bool shake_update(shake_t *k, float x, float y, float z, float dt)
 }
 
 /* 自证样本生成：按帧号给出加速度（dt=0.045 ⇒ 前 12 帧 = 基线预热期）。
- * 标尺按真机实测取：静止模长 31（1g）、晃动 52→14 交替（±0.68g）、
- * 点按冲击 = 单帧 52；倾斜 = 重力在 x/z 之间轮转、**模长恒为 31**（证明"转设备不触发"）。 */
-enum { SH_REST, SH_TILT, SH_TAP, SH_DOUBLE_TAP, SH_SHAKE, SH_REST_THEN_SHAKE, SH_TWICE,
-       SH_BOOT_MOVING };
+ * 标尺按真机实测取：静止模长 31（1g）、用力晃 = 58→6 交替（±0.8~0.87g）、
+ * 点按冲击 = 单帧 58；倾斜 = 重力在 x/z 之间轮转、**模长恒为 31**（证明"转设备不触发"）。
+ * "轻碰一下"= 单帧 44（≈0.42g 偏离，达不到 0.5g 阈值）。 */
+enum { SH_REST, SH_TILT, SH_TAP, SH_NUDGE, SH_DOUBLE_TAP, SH_SHAKE, SH_LONG_SHAKE,
+       SH_PAUSE_SHAKE, SH_SHORT_GAP, SH_BOOT_MOVING };
 
 static void shake_sample(int mode, int f, float *x, float *y, float *z)
 {
-    static const float wob[] = { 31, 52, 14, 52, 14, 52, 14, 52, 14, 31 };
+    static const float wob[] = { 31, 58, 6, 58, 6, 58, 6, 58, 6, 31 };
     *x = 0.0f;
     *y = 0.0f;
     *z = 31.0f;
@@ -187,22 +223,28 @@ static void shake_sample(int mode, int f, float *x, float *y, float *z)
         break;
     }
     case SH_TAP:
-        *z = (f == 14) ? 52.0f : 31.0f;
+        *z = (f == 14) ? 58.0f : 31.0f;
+        break;
+    case SH_NUDGE:                                  /* 轻碰一下：两帧 55（单帧够强，但只有 2 帧） */
+        *z = (f == 14 || f == 15) ? 55.0f : 31.0f;
         break;
     case SH_DOUBLE_TAP:
-        *z = (f == 14 || f == 21) ? 52.0f : 31.0f;   /* 间隔 0.3s，同一窗口内 2 帧 */
+        *z = (f == 14 || f == 21) ? 58.0f : 31.0f;   /* 间隔 0.3s，同一窗口内 2 帧 */
         break;
     case SH_SHAKE:
-        *z = (f >= 14 && f < 24) ? wob[f - 14] : 31.0f;
+        *z = (f >= 14 && f < 34) ? wob[(f - 14) % 10] : 31.0f;   /* 连晃 0.9s */
         break;
-    case SH_REST_THEN_SHAKE:
-        *z = (f >= 30 && f < 40) ? wob[f - 30] : 31.0f;
+    case SH_LONG_SHAKE:
+        *z = (f >= 14 && f < 44) ? wob[(f - 14) % 10] : 31.0f;   /* 连晃 1.35s */
         break;
-    case SH_TWICE:
-        *z = ((f >= 14 && f < 24) || (f >= 44 && f < 54)) ? wob[f % 10] : 31.0f;
+    case SH_PAUSE_SHAKE:
+        *z = ((f >= 14 && f < 24) || (f >= 44 && f < 54)) ? wob[(f % 10)] : 31.0f;
+        break;
+    case SH_SHORT_GAP:
+        *z = ((f >= 14 && f < 24) || (f >= 27 && f < 37)) ? wob[f % 10] : 31.0f;
         break;
     case SH_BOOT_MOVING:
-        *z = (f < 2) ? 52.0f : 31.0f;                /* 开机瞬间设备正在动 */
+        *z = (f < 2) ? 58.0f : 31.0f;                /* 开机瞬间设备正在动 */
         break;
     default:
         break;
@@ -219,14 +261,16 @@ static void shake_selftest(void)
         int want;
         const char *what;
     } cases[] = {
-        { SH_REST,            60, 0, "静止 2.7s" },
-        { SH_TILT,            60, 0, "转动设备（模长恒定）" },
-        { SH_TAP,             60, 0, "点一下屏幕（1 帧冲击）" },
-        { SH_DOUBLE_TAP,      60, 0, "0.3s 内点两下" },
-        { SH_SHAKE,           60, 1, "晃一下（0.45s）" },
-        { SH_REST_THEN_SHAKE, 60, 1, "静止一会儿后再晃" },
-        { SH_TWICE,           80, 2, "间隔 1.35s 晃两次" },
-        { SH_BOOT_MOVING,     60, 0, "开机瞬间设备在动（预热期不判定）" },
+        { SH_REST,         60, 0, "静止 2.7s" },
+        { SH_TILT,         60, 0, "转动设备（模长恒定）" },
+        { SH_NUDGE,        60, 0, "轻碰一下（2 帧，够强但不够久）" },
+        { SH_TAP,          60, 0, "点一下屏幕（1 帧冲击）" },
+        { SH_DOUBLE_TAP,   60, 0, "0.3s 内点两下" },
+        { SH_SHAKE,        60, 1, "用力晃一下（0.9s）→ 只出一次" },
+        { SH_LONG_SHAKE,   70, 1, "一直晃 1.35s → 仍只出一次" },
+        { SH_PAUSE_SHAKE,  70, 2, "晃→停稳→再晃 = 两次" },
+        { SH_SHORT_GAP,    60, 1, "晃→只停 0.13s→再晃 = 一次" },
+        { SH_BOOT_MOVING,  60, 0, "开机瞬间设备在动（预热期不判定）" },
     };
     int pass = 0;
     const int total = (int)(sizeof(cases) / sizeof(cases[0]));
@@ -402,7 +446,8 @@ static void on_shake(void)
         return;
     }
     aqua_fishing_press(&s_fishing, &s_scene);
-    ESP_LOGI(TAG, "shake -> %s", aqua_fishing_phase_name(s_fishing.phase));
+    ESP_LOGI(TAG, "shake -> %s (peak %.2fg)", aqua_fishing_phase_name(s_fishing.phase),
+             s_shake.last_peak);
 }
 
 static void handle_touch(int64_t now_us)
@@ -683,9 +728,9 @@ void ui_aquarium_poll(void)
             const bool shake = shake_update(&s_shake, (float)ix, (float)iy, (float)iz, dt);
             if (s_req_imu > 0) {
                 s_req_imu--;
-                ESP_LOGI(TAG, "imu x=%d y=%d z=%d m=%.1f base=%.1f hits=%d peak=%.1f",
+                ESP_LOGI(TAG, "imu x=%d y=%d z=%d m=%.1f base=%.1f hits=%d peak=%.1f armed=%d",
                          ix, iy, iz, sqrtf((float)(ix * ix + iy * iy + iz * iz)),
-                         s_shake.base, (int)s_shake.hits, s_shake.peak);
+                         s_shake.base, (int)s_shake.hits, s_shake.peak, (int)s_shake.armed);
             }
             if (shake) {
                 if (s_tap_us && now - s_tap_us < (int64_t)(SHAKE_AFTER_TAP * 1000000.0f)) {
