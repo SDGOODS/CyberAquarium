@@ -196,3 +196,55 @@ bool aqua_spr_dsc(const aqua_spr_t *s, int frame, lv_img_dsc_t *dsc)
     dsc->data = (const uint8_t *)(s->frames + (size_t)frame * w * h);
     return true;
 }
+
+/* 带缩放的 blit（最近邻）：钓鱼时鱼被拉出水面、飞向顶部计数板时会缩小。
+ * 只在这条路径上用，区域小，不值得为它上插值。
+ * scale = 1.0 时退化成 aqua_blit。 */
+void aqua_blit_scaled(uint16_t *fb, int fbw, int fbh, const aqua_spr_t *s, int frame,
+                      int cx, int cy, float scale)
+{
+    if (!s || fb == NULL) {
+        return;
+    }
+    if (scale <= 0.02f) {
+        return;
+    }
+    if (scale > 0.98f) {
+        aqua_blit(fb, fbw, fbh, s, frame, cx, cy);
+        return;
+    }
+    const int total = s->hdr->total;
+    if (frame < 0 || frame >= total) {
+        frame %= total;
+        if (frame < 0) frame += total;
+    }
+    const int sw = s->hdr->w;
+    const int sh = s->hdr->h;
+    const uint16_t *src = s->frames + (size_t)frame * sw * sh;
+
+    int dw = (int)((float)sw * scale + 0.5f);
+    int dh = (int)((float)sh * scale + 0.5f);
+    if (dw < 2) dw = 2;
+    if (dh < 2) dh = 2;
+
+    int x0 = cx - (dw >> 1);
+    int y0 = cy - (dh >> 1);
+    for (int dy = 0; dy < dh; dy++) {
+        int py = y0 + dy;
+        if (py < 0 || py >= fbh) {
+            continue;
+        }
+        int sy = dy * sh / dh;
+        const uint16_t *sr = src + (size_t)sy * sw;
+        for (int dx = 0; dx < dw; dx++) {
+            int px = x0 + dx;
+            if (px < 0 || px >= fbw) {
+                continue;
+            }
+            uint16_t v = sr[dx * sw / dw];
+            if (v) {
+                fb[(size_t)py * fbw + px] = v;
+            }
+        }
+    }
+}

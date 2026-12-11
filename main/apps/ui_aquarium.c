@@ -29,6 +29,7 @@
 #include "sdgoods_board.h"
 #include "aqua_scene.h"
 #include "aqua_panel.h"
+#include "aqua_fishing.h"
 
 LV_FONT_DECLARE(si_yuan_black_icon_16);
 
@@ -50,6 +51,7 @@ static lv_obj_t   *s_canvas;
 static lv_obj_t   *s_toast;
 static uint16_t   *s_fb;          /* 360x360 RGB565，PSRAM */
 static aqua_scene_t s_scene;
+static aqua_fishing_t s_fishing;
 static bool        s_ready;
 
 static int64_t     s_last_frame_us;
@@ -70,6 +72,8 @@ static volatile uint8_t s_req_probe;     /* 逐帧打印 0 号鱼位移 + 帧间
 static volatile uint8_t s_req_kind_off;  /* 取消选中缸里第一种鱼（模拟点格子关掉） */
 static volatile uint8_t s_req_kind_all;  /* 全部物种重新选中 */
 static volatile uint8_t s_req_panel_close; /* 关掉选鱼面板（截屏/调试用） */
+static volatile uint8_t s_req_rod;         /* 钓竿动作（合成点按会飘，留个等效入口） */
+static volatile uint8_t s_req_tier;        /* 钓鱼档位循环 0→1→2→3 */
 static bool        s_paused;             /* 控制中心等系统浮层盖在上面 */
 static bool        s_panel_was_open;
 
@@ -106,6 +110,10 @@ void sdgoods_console_ext_cmd(char c)
         swipe_selftest();      /* 纯函数自证，不碰 LVGL，直接在 console 任务里跑 */
     } else if (c == 'h' || c == 'H') {
         aqua_panel_hit_selftest();   /* 网格热区换算 + 三块热区边界 */
+    } else if (c == 'j' || c == 'J') {
+        s_req_rod = 1;
+    } else if (c == 'd' || c == 'D') {
+        s_req_tier = 1;
     } else if (c == 'q' || c == 'Q') {
         s_req_panel_close = 1;       /* 关面板：真实点击还没法合成，留个等效入口 */
     }
@@ -129,6 +137,7 @@ static void enter_style(aqua_style_t st)
         show_toast("ASSET ERR", 4000);
         return;
     }
+    aqua_fishing_init(&s_fishing, &s_scene, s_scene.params.fishing);
     aqua_panel_rebuild();     /* 面板按新画风的物种表重铺 */
     show_toast(aqua_style_name_en(st), 1400);
     ESP_LOGI(TAG, "style -> %s", aqua_style_name_en(st));
@@ -137,7 +146,16 @@ static void enter_style(aqua_style_t st)
 /* 面板改了参数：立即生效（重排鱼群 + 重画背景） */
 static void on_params_changed(void)
 {
+    /* 面板打开时钓鱼是冻结的，可能正有鱼被钓着。apply() 会就地重排鱼群，
+     * 直接带着 hooked 下标过去会指到别的鱼（那条鱼的 in_hand 也会留在原地），
+     * 所以先收竿再改参数。 */
+    if (s_fishing.hooked >= 0) {
+        aqua_fishing_set_tier(&s_fishing, &s_scene, s_fishing.tier);
+    }
     aqua_scene_apply(&s_scene);
+    if ((int)s_fishing.tier != (int)s_scene.params.fishing) {
+        aqua_fishing_set_tier(&s_fishing, &s_scene, s_scene.params.fishing);
+    }
 }
 
 /* ------------------------------------------------------------------ 手势 */
@@ -234,6 +252,9 @@ static void handle_touch(int64_t now_us)
                 ESP_LOGI(TAG, "swipe up@release (%d,%d)->(%d,%d) %dms",
                          (int)s_press_pt.x, (int)s_press_pt.y, (int)p.x, (int)p.y,
                          (int)((now_us - s_press_us) / 1000));
+            } else if (aqua_fishing_active(&s_fishing)) {
+                /* 钓鱼模式下点按 = 抛竿 / 提竿 / 收线（和上游一样，钓鱼时投喂停用） */
+                aqua_fishing_press(&s_fishing, &s_scene);
             } else {
                 int n = aqua_scene_feed(&s_scene, s_press_pt.x, s_press_pt.y);
                 ESP_LOGI(TAG, "feed (%d,%d) -> %d", (int)s_press_pt.x, (int)s_press_pt.y, n);
@@ -322,6 +343,7 @@ void ui_aquarium_start(void)
     }
 
     /* 面板最后建：保证它压在 canvas 之上 */
+    aqua_fishing_init(&s_fishing, &s_scene, s_scene.params.fishing);
     aqua_panel_init(s_scr, &s_scene, on_params_changed);
 
     s_last_frame_us = esp_timer_get_time();
@@ -344,6 +366,22 @@ void ui_aquarium_poll(void)
     if (s_req_panel_close) {
         s_req_panel_close = 0;
         aqua_panel_close();
+    }
+    if (s_req_tier) {
+        s_req_tier = 0;
+        int t = (int)s_scene.params.fishing + 1;
+        if (t > 3) {
+            t = 0;
+        }
+        s_scene.params.fishing = (uint8_t)t;
+        aqua_params_save(s_scene.style, &s_scene.params);
+        aqua_fishing_set_tier(&s_fishing, &s_scene, t);
+        aqua_panel_rebuild();
+        ESP_LOGI(TAG, "fishing tier -> %d", t);
+    }
+    if (s_req_rod) {
+        s_req_rod = 0;
+        aqua_fishing_press(&s_fishing, &s_scene);
     }
     if (s_req_setup) {
         s_req_setup = 0;
@@ -427,7 +465,9 @@ void ui_aquarium_poll(void)
     const float bx = s_scene.fish[0].x, by = s_scene.fish[0].y;
     const int64_t t_draw = esp_timer_get_time();
     aqua_scene_step(&s_scene, dt);
+    aqua_fishing_step(&s_fishing, &s_scene, dt);
     aqua_scene_draw(&s_scene, s_fb);
+    aqua_fishing_draw(&s_fishing, &s_scene, s_fb);
     lv_obj_invalidate(s_canvas);
     if (s_req_kind_off) {
         /* 和面板点格子走完全相同的路径：改 on[] → apply（就地换鱼）→ 落盘 */

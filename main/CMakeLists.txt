@@ -24,6 +24,7 @@ idf_component_register(
         "apps/aqua_assets.c"
         "apps/aqua_scene.c"
         "apps/aqua_panel.c"
+        "apps/aqua_fishing.c"
         "apps/ui_aquarium.c"
 
     EMBED_FILES

@@ -39,6 +39,7 @@ typedef struct {
     uint8_t count;                /* 总条数 1..8 */
     uint8_t plants;               /* 水草簇数 0..6（仅 LINE / NEON 程序化绘制） */
     uint8_t feed;                 /* 0=关 1=30s 2=90s 3=300s */
+    uint8_t fishing;              /* 钓鱼：0=关 1/2/3 = 难度档（3 最友好） */
 } aqua_params_t;
 
 void aqua_params_default(aqua_style_t st, aqua_params_t *p);
@@ -61,6 +62,8 @@ typedef struct {
                          * 7 条鱼必然两两长期"重叠"，避让每帧把坐标推开 ⇒ 原地抖。 */
     int8_t food;        /* 正在追的饵下标，-1 = 无 */
     float eat_flash;    /* 刚吃完的发光计时 */
+    uint8_t in_hand;    /* 1 = 钓鱼中被"接管"：位置由 aqua_fishing 决定，
+                         * 巡游/避让/绘制全部跳过（否则会被自己的转向逻辑拽走） */
 } aqua_fish_t;
 
 typedef struct {

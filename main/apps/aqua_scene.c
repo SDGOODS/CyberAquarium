@@ -124,6 +124,7 @@ void aqua_params_default(aqua_style_t st, aqua_params_t *p)
     memset(p, 0, sizeof(*p));
     p->plants = 5;
     p->feed = 0;
+    p->fishing = 3;        /* 默认开钓鱼、默认档 3（窗口 1.5s，最友好） */
     if (st >= AQUA_STYLES) {
         st = AQUA_LINE;
     }
@@ -149,9 +150,19 @@ void aqua_params_load(aqua_style_t st, aqua_params_t *p)
     }
     char key[8];
     params_key(st, key, sizeof(key));
-    aqua_params_t tmp;
-    size_t sz = sizeof(tmp);
-    if (nvs_get_blob(h, key, &tmp, &sz) == ESP_OK && sz == sizeof(tmp)) {
+    /* 老固件存的 blob 比现在少一个字节（还没有 fishing 字段）。
+     * 只认"完全等长"会把用户选好的鱼种全部重置，所以这里按实际长度前缀拷贝，
+     * 缺的尾部字段用默认值补（fishing 正好是最后一个字段）。 */
+    uint8_t buf[sizeof(aqua_params_t)];
+    memset(buf, 0, sizeof(buf));
+    size_t sz = sizeof(buf);
+    if (nvs_get_blob(h, key, buf, &sz) == ESP_OK && sz >= 8 && sz <= sizeof(buf)) {
+        aqua_params_t tmp;
+        aqua_params_default(st, &tmp);
+        memcpy(&tmp, buf, sz);
+        if (sz < sizeof(tmp)) {
+            tmp.fishing = 3;
+        }
         *p = tmp;
     }
     nvs_close(h);
@@ -680,8 +691,8 @@ void aqua_scene_step(aqua_scene_t *s, float dt)
     s->time += dt;
     s->fullness = fmaxf(0.0f, s->fullness - dt * 0.0045f);
 
-    /* 自动投喂：0=关，1/2/3 = 30/90/300 秒一把 */
-    if (s->params.feed > 0) {
+    /* 自动投喂：0=关，1/2/3 = 30/90/300 秒一把；钓鱼时停（饵会被鱼抢走，且和鱼钩抢目标） */
+    if (s->params.feed > 0 && s->params.fishing == 0) {
         static const float iv[] = { 0.0f, 30.0f, 90.0f, 300.0f };
         int idx = s->params.feed > 3 ? 3 : s->params.feed;
         if (s->time - s->last_feed >= iv[idx]) {
@@ -709,6 +720,15 @@ void aqua_scene_step(aqua_scene_t *s, float dt)
     /* 鱼 */
     for (int i = 0; i < s->nfish; i++) {
         aqua_fish_t *f = &s->fish[i];
+
+        if (f->in_hand) {
+            /* 被钓着：坐标由钓鱼层每帧写入，这里只推进姿态（尾巴还在摆） */
+            if (++f->pose_tick >= 1) {
+                f->pose_tick = 0;
+                f->pose++;
+            }
+            continue;
+        }
 
         /* 找最近的饵 */
         int best = -1;
@@ -976,6 +996,9 @@ void aqua_scene_draw(aqua_scene_t *s, uint16_t *fb)
         const aqua_fish_t *f = order[i];
         if (f->kind < 0 || f->kind >= def->count) {
             continue;          /* -1 = 正在重新分配物种，这一帧先不画 */
+        }
+        if (f->in_hand) {
+            continue;          /* 被钓着：由 aqua_fishing_draw 画在手的/空中的位置 */
         }
         const aqua_spr_t *sp = aqua_spr(def->sprites[f->kind]);
         if (!sp) {

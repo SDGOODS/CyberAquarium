@@ -61,6 +61,10 @@ const uint16_t *aqua_bg(const char *name, uint16_t *w, uint16_t *h);
 /* 以 (cx,cy) 为中心把一帧合成到 fb（透明键 0 跳过），自动裁剪到画布内。 */
 void aqua_blit(uint16_t *fb, int fbw, int fbh, const aqua_spr_t *s, int frame, int cx, int cy);
 
+/* 缩放 blit（最近邻），(cx,cy) 为中心。钓鱼时鱼飞向计数板会缩小。 */
+void aqua_blit_scaled(uint16_t *fb, int fbw, int fbh, const aqua_spr_t *s, int frame,
+                      int cx, int cy, float scale);
+
 /* 把一帧画到 fb 的左上角 (x,y)（锚点左上），用于铺底。 */
 void aqua_blit_at(uint16_t *fb, int fbw, int fbh, const aqua_spr_t *s, int frame, int x, int y);
 

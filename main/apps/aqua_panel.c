@@ -36,7 +36,8 @@ static const char *TAG = "aqua_panel";
 #define GRID_TOP    92
 #define GRID_BOTTOM 256
 #define GRID_Y      GRID_TOP
-#define STEP_BTN    44
+#define STEP_BTN    40
+#define STEP_PITCH  46      /* 4 行：76 / 122 / 168 / 214，末行下沿 254 */
 
 /* 底部按钮条：切页 / 关闭都放在拇指最容易够到的下沿。
  * 两个 96×46 的方块对称排在圆心两侧，最外下角 (78,312)/(282,312) 距圆心 167px，
@@ -58,7 +59,7 @@ static const char *TAG = "aqua_panel";
  *     网格外扩 8px 也算最近的格子，边缘那几格不用点准圆心）
  *   - 底栏按钮 96×46 → 热区 104×56
  */
-#define STEP_HIT    54
+#define STEP_HIT    STEP_PITCH   /* 热区 = 行距 ⇒ 上下相邻正好相接、不重叠 */
 #define GRID_HIT_PAD 6
 #define BAR_HIT_W   (BAR_W + BAR_GAP)   /* 相邻两键的热区正好相接，中间不留死缝 */
 #define BAR_HIT_H   (BAR_H + 10)
@@ -79,7 +80,7 @@ static lv_img_dsc_t s_tile_dsc[GRID_COLS * GRID_ROWS];
 static lv_obj_t  *s_title;
 static lv_obj_t  *s_btn_page;
 static lv_obj_t  *s_grid_hit;
-static lv_obj_t  *s_val[3];
+static lv_obj_t  *s_val[4];
 static lv_obj_t  *s_btn_apply;
 static aqua_scene_t *s_scene;
 static void     (*s_on_change)(void);
@@ -285,6 +286,7 @@ void aqua_panel_hit_selftest(void)
 static void refresh_values(void)
 {
     static const char *const feed_name[] = { "OFF", "30s", "90s", "5m" };
+    static const char *const fish_name[] = { "OFF", "1", "2", "3" };
     char b[16];
     /* 老 NVS 里可能存着 count < 种类数：纠正后写回，别让界面和缸里两套数。
      * 缸那边 count_for_pool() 也用同一个下限，所以这里不必再回调重排。 */
@@ -298,6 +300,7 @@ static void refresh_values(void)
     snprintf(b, sizeof(b), "%d", s_scene->params.plants);
     lv_label_set_text(s_val[1], b);
     lv_label_set_text(s_val[2], feed_name[s_scene->params.feed > 3 ? 3 : s_scene->params.feed]);
+    lv_label_set_text(s_val[3], fish_name[s_scene->params.fishing > 3 ? 3 : s_scene->params.fishing]);
 }
 
 static void step_apply(int row, int dir)
@@ -319,6 +322,11 @@ static void step_apply(int row, int dir)
     case 2:
         if (dir > 0 && p->feed < 3) p->feed++;
         else if (dir < 0 && p->feed > 0) p->feed--;
+        break;
+    case 3:
+        /* 0=关，1/2/3 = 难度档（3 最友好：窗口 1.5s、鱼来得最快） */
+        if (dir > 0 && p->fishing < 3) p->fishing++;
+        else if (dir < 0 && p->fishing > 0) p->fishing--;
         break;
     default:
         break;
@@ -524,15 +532,15 @@ void aqua_panel_init(lv_obj_t *parent, aqua_scene_t *scene, void (*on_change)(vo
     lv_obj_clear_flag(s_page_setup, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_clear_flag(s_page_setup, LV_OBJ_FLAG_CLICKABLE);
 
-    static const char *const names[3] = { "COUNT", "PLANTS", "FEED" };
-    for (int r = 0; r < 3; r++) {
-        const int y = 86 + r * 54;   /* 末行下沿 238，离底栏 28px */
-        /* 标签从 x=56 起排：'PLANTS' 六个字母在 16px 字体下约 62px 宽，
-         * 原来的 x=80 会顶到减号键（x=138）上 */
-        make_label(s_page_setup, names[r], C_DIM, 56, y + 14);
+    static const char *const names[4] = { "COUNT", "PLANTS", "FEED", "FISHING" };
+    for (int r = 0; r < 4; r++) {
+        const int y = 76 + r * STEP_PITCH;
+        /* 标签从 x=56 起排：'PLANTS'/'FISHING' 七个字母在 16px 字体下约 66px 宽，
+         * 从 x=80 起会顶到减号键（x=138）上 */
+        make_label(s_page_setup, names[r], C_DIM, 52, y + 12);
         make_step_btn(s_page_setup, 138, y, "-");
         make_step_hit(s_page_setup, r, -1, 138, y);
-        s_val[r] = make_label(s_page_setup, "0", C_TEXT, 193, y + 14);
+        s_val[r] = make_label(s_page_setup, "0", C_TEXT, 193, y + 12);
         lv_obj_set_width(s_val[r], 40);
         lv_obj_set_style_text_align(s_val[r], LV_TEXT_ALIGN_CENTER, 0);
         make_step_btn(s_page_setup, 234, y, "+");
