@@ -89,7 +89,8 @@ static float s_st_jerk_g;
 static int   s_st_trig;
 static int   s_st_dev_frames;   /* 偏离超阈值的总帧数 */
 static int   s_st_armed_frames; /* 其中 armed=1 的（应该能触发） */
-static int   s_st_cool_frames;  /* 其中 cool>0 的（被最短间隔挡住） */
+static int   s_st_blocked_frames; /* 其中 armed=0 的（被不应期挡住） */
+static int   s_st_low_frames;   /* 其中"手停住"（dev<0.12g）的帧数：恢复的燃料 */
 static bool        s_paused;             /* 控制中心等系统浮层盖在上面 */
 static bool        s_panel_was_open;
 static int64_t     s_tap_us;             /* 上一次屏幕点按（松手）时刻，用于抑制晃动误触发 */
@@ -116,8 +117,9 @@ static int64_t     s_tap_us;             /* 上一次屏幕点按（松手）时
 #define SHAKE_JERK_G   0.25f    /* 相邻两帧模长变化 ≥0.25g：真"甩"才有，慢慢转方向没有 */
 #define SHAKE_CONSEQ   2        /* 连续超阈值帧数 */
 #define SHAKE_WINDOW   0.35f    /* 峰值窗口（秒） */
-#define SHAKE_COOL     0.45f    /* 两次触发的最短间隔（秒） */
-#define SHAKE_QUIET_T  0.30f    /* 距离上一个"强样本"超过这么久才允许下一次触发 */
+#define SHAKE_LOW_G    0.12f    /* "手停住了"：偏离回落到 0.12g 以内 */
+#define SHAKE_LOW_FRAMES 3      /* 连续这么多帧很安静 ⇒ 允许下一次（≈0.135s，比半个振动周期长） */
+#define SHAKE_REARM_MAX 1.50f   /* 兜底：触发后最多这么久一定恢复（绝不永久卡死） */
 #define SHAKE_WARMUP   0.50f    /* 启动/恢复后先用这段时间把基线拉正（拿在手上开机也不会误判） */
 #define SHAKE_AFTER_TAP 0.30f   /* 刚点过屏幕的这段时间内不判晃动（防"点一下=喂食+钓鱼"） */
 
@@ -129,13 +131,13 @@ typedef struct {
     float   peak;   /* 窗口内最大偏离 */
     float   prev_m; /* 上一帧模长（算 jerk 用） */
     float   jerk;   /* 窗口内最大帧间变化 */
-    float   cool;   /* 两次触发的最短间隔剩余 */
+    float   rearm;  /* 触发后的不应期剩余（到点强制恢复，兜底用） */
     float   warm;   /* 基线预热已用时长 */
-    float   quiet;  /* 触发后连续安静了多久 */
     float   last_peak; /* 上一次触发的峰值偏离（日志用，便于现场标定） */
     uint8_t consec; /* 当前连续超阈值帧数 */
+    uint8_t lowrun; /* 连续"很安静"的帧数（手停住了） */
     uint8_t init;   /* 已收到第一帧 */
-    uint8_t armed;  /* 1 = 允许触发；触发后要"停稳"才重新武装 */
+    uint8_t armed;  /* 1 = 允许触发 */
 } shake_t;
 
 static shake_t s_shake;
@@ -188,10 +190,6 @@ static bool shake_update(shake_t *k, float x, float y, float z, float dt)
     k->prev_m = m;
     const bool strong = (dev >= SHAKE_DEV_G * g);
 
-    if (k->cool > 0.0f) {
-        k->cool -= dt;
-    }
-
     /* 峰值 / 帧间变化：窗口内每帧都记（弱帧也可能是峰值回落的那一侧） */
     k->win += dt;
     if (k->win > SHAKE_WINDOW) {
@@ -206,27 +204,34 @@ static bool shake_update(shake_t *k, float x, float y, float z, float dt)
         k->jerk = jerk;
     }
 
+    if (k->rearm > 0.0f) {
+        k->rearm -= dt;
+    }
+    /* "手停住了"：偏离几乎回到 0。一次挥动过零点只有 ~10ms，但 22Hz 采样正巧可能连采
+     * 两帧零点（一个半周期 ≈100ms 只有 2 个点）⇒ 要求 **3 帧**（135ms > 半周期）才算停手。 */
+    const bool calm = (dev < SHAKE_LOW_G * g);
+    k->lowrun = calm ? (uint8_t)((k->lowrun < 255) ? (k->lowrun + 1) : 255) : 0;
+
     if (strong) {
         k->consec = (k->consec < 255) ? (uint8_t)(k->consec + 1) : 255;
-        k->quiet = 0.0f;                /* quiet = 距离上一个强样本的时间 */
     } else {
         k->consec = 0;
-        k->quiet += dt;                 /* quiet = 距离上一个"强样本"的时间 */
     }
 
     if (!k->armed) {
-        /* 重新武装：距离上一个强样本够久（设备已经停下来）+ 过了最短间隔。
-         * 用"时间"而不是"偏离回落到某阈值"——后者会被基线漂移拖死。 */
-        if (k->quiet >= SHAKE_QUIET_T && k->cool <= 0.0f) {
+        /* 恢复的两条路（任一成立即可）：
+         *   ① 连续 3 帧"手停住了"（≈0.135s，比一次振动的半个周期长）—— 甩完自然会有；
+         *   ② 不应期到点强制恢复 —— 兜底，保证"再甩一定能再动"。
+         * ⚠️ 之前只有一条「连续 0.3s 偏离 <0.32g」，真机实测（imu stats maxrun=55、
+         *     armed=9 帧）甩动之间根本攒不满 0.3s，于是第一次之后就永久哑掉： */
+        if (k->lowrun >= SHAKE_LOW_FRAMES || k->rearm <= 0.0f) {
             k->armed = 1;
             k->win = 0.0f;
             k->consec = 0;
             k->peak = 0.0f;
             k->jerk = 0.0f;
+            k->lowrun = 0;
         }
-        return false;
-    }
-    if (k->cool > 0.0f) {           /* 还在最短间隔里（理论上与 armed 互斥，兜底） */
         return false;
     }
 
@@ -241,8 +246,8 @@ static bool shake_update(shake_t *k, float x, float y, float z, float dt)
     if (sharp && (repeated || single)) {
         k->last_peak = k->peak / g;
         k->armed = 0;
-        k->cool = SHAKE_COOL;
-        k->quiet = 0.0f;
+        k->rearm = SHAKE_REARM_MAX;
+        k->lowrun = 0;
         k->win = 0.0f;
         k->consec = 0;
         k->peak = 0.0f;
@@ -258,7 +263,8 @@ static bool shake_update(shake_t *k, float x, float y, float z, float dt)
  * "轻碰一下"= 单帧 50（≈0.6g 偏离，够不到 1g 的单帧阈值）；"狠甩一下"= 单帧 65（≈1.1g）。
  * 采样 ~22Hz，一次短促甩腕只有 2~3 个点 —— 样本也按这个密度给。 */
 enum { SH_REST, SH_TILT, SH_QUICK_FLIP, SH_TAP, SH_NUDGE, SH_FLICK, SH_DOUBLE_TAP, SH_SHAKE,
-       SH_HARD_SHAKE, SH_LONG_SHAKE, SH_PAUSE_SHAKE, SH_SHORT_GAP, SH_BOOT_MOVING };
+       SH_HARD_SHAKE, SH_LONG_SHAKE, SH_PAUSE_SHAKE, SH_QUICK_TWICE, SH_SHORT_GAP,
+       SH_BOOT_MOVING };
 
 static void shake_sample(int mode, int f, float *x, float *y, float *z)
 {
@@ -304,8 +310,14 @@ static void shake_sample(int mode, int f, float *x, float *y, float *z)
     case SH_PAUSE_SHAKE:
         *z = ((f >= 14 && f < 24) || (f >= 44 && f < 54)) ? wob[(f % 10)] : 31.0f;
         break;
+    case SH_QUICK_TWICE:
+        /* 甩一下（0.45s）→ 手停 0.18s → 再甩一下。这就是用户实际的操作节奏：
+         * 必须两次都认。旧实现要求"停稳 0.3s"才恢复 ⇒ 这里只认一次（阴控）。 */
+        *z = ((f >= 14 && f < 24) || (f >= 28 && f < 38)) ? wob[f % 10] : 31.0f;
+        break;
     case SH_SHORT_GAP:
-        *z = ((f >= 14 && f < 24) || (f >= 27 && f < 37)) ? wob[f % 10] : 31.0f;
+        /* 中间只有 1 帧回落：这是挥动自身的过零点，不是"停手"，不能算新的一甩 */
+        *z = ((f >= 14 && f < 24) || (f >= 25 && f < 35)) ? wob[f % 10] : 31.0f;
         break;
     case SH_BOOT_MOVING:
         *z = (f < 2) ? 58.0f : 31.0f;                /* 开机瞬间设备正在动 */
@@ -336,7 +348,8 @@ static void shake_selftest(void)
         { SH_HARD_SHAKE,   70, 2, "狠甩两次（间隔 1.35s）→ 两次" },
         { SH_LONG_SHAKE,   70, 1, "一直晃 1.35s → 仍只出一次" },
         { SH_PAUSE_SHAKE,  70, 2, "晃→停稳→再晃 = 两次" },
-        { SH_SHORT_GAP,    60, 1, "晃→只停 0.13s→再晃 = 一次" },
+        { SH_QUICK_TWICE,  60, 2, "甩→停 0.18s→再甩 = 两次" },
+        { SH_SHORT_GAP,    60, 1, "中间只回落 1 帧（过零点）= 一次" },
         { SH_BOOT_MOVING,  60, 0, "开机瞬间设备在动（预热期不判定）" },
     };
     int pass = 0;
@@ -835,8 +848,8 @@ void ui_aquarium_poll(void)
                     if (s_shake.armed) {
                         s_st_armed_frames++;
                     }
-                    if (s_shake.cool > 0.0f) {
-                        s_st_cool_frames++;
+                    if (!s_shake.armed) {
+                        s_st_blocked_frames++;
                     }
                     if (s_st_run > s_st_maxrun) {
                         s_st_maxrun = s_st_run;
@@ -856,9 +869,10 @@ void ui_aquarium_poll(void)
                          s_dev_max / g1);
                 if (s_req_imu == 0) {
                     ESP_LOGI(TAG, "imu stats peak=%.2fg maxrun=%d jerk=%.2fg trig=%d "
-                                  "frames=%d armed=%d cool=%d",
+                                  "frames=%d armed=%d blocked=%d lowrun=%d rearm=%.2f",
                              s_st_peak_g, s_st_maxrun, s_st_jerk_g, s_st_trig,
-                             s_st_dev_frames, s_st_armed_frames, s_st_cool_frames);
+                             s_st_dev_frames, s_st_armed_frames, s_st_blocked_frames,
+                             (int)s_shake.lowrun, s_shake.rearm);
                     s_dev_max = 0.0f;
                     s_st_run = 0;
                     s_st_maxrun = 0;
@@ -867,7 +881,7 @@ void ui_aquarium_poll(void)
                     s_st_trig = 0;
                     s_st_dev_frames = 0;
                     s_st_armed_frames = 0;
-                    s_st_cool_frames = 0;
+                    s_st_blocked_frames = 0;
                 }
             }
             if (shake) {
