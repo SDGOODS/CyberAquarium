@@ -496,6 +496,28 @@ static void fish_init(aqua_scene_t *s, aqua_fish_t *f, int kind)
     fish_retarget(s, f);
 }
 
+/* 从屏幕外游进来：起点在画面左右边缘之外 70px，径直游向缸里。
+ * 这期间 entering=1，跳过椭圆边界反弹（否则第一帧就被弹回屏幕外）。 */
+static void fish_spawn_edge(aqua_scene_t *s, aqua_fish_t *f, int kind, int8_t side)
+{
+    const style_def_t *def = &s_styles[s->style];
+    memset(f, 0, sizeof(*f));
+    fish_set_kind(s, f, kind);
+    f->speed = randr(s, def->speed_min, def->speed_max);
+    f->size = randr(s, def->size_min, def->size_max);
+    f->pose = (uint16_t)(randf(s) * 4096.0f);
+    f->facing = side;                      /* +1 = 朝右游（从左边缘进） */
+    f->food = -1;
+    f->y = randr(s, 132.0f, 234.0f);       /* 圆屏中段，进出时都在可见区 */
+    f->x = (side > 0) ? -70.0f : (float)(AQUA_W + 70);
+    f->vx = (float)side * f->speed * 1.5f; /* 比巡游快一点，像"赶回来" */
+    f->vy = 0.0f;
+    f->entering = 1;
+    f->tx = 180.0f + randr(s, -70.0f, 70.0f);
+    f->ty = f->y + randr(s, -26.0f, 26.0f);
+    f->retarget = 2.5f;
+}
+
 /* 打一行"缸里到底是谁"的日志：验证选中的物种真的进去了 */
 static void log_fish(const aqua_scene_t *s, int np, const char *what)
 {
@@ -505,7 +527,7 @@ static void log_fish(const aqua_scene_t *s, int np, const char *what)
         off += snprintf(kb + off, sizeof(kb) - (size_t)off, "%s%d",
                         i ? "," : "", (int)s->fish[i].kind);
     }
-    ESP_LOGI(TAG, "%s n=%d pool=%d kinds=%s", what, s->nfish, np, kb);
+    ESP_LOGI(TAG, "%s n=%d pool=%d pend=%d kinds=%s", what, s->nfish, np, s->nret, kb);
 }
 
 static void scene_spawn(aqua_scene_t *s)
@@ -532,6 +554,36 @@ static void scene_spawn(aqua_scene_t *s)
     }
 
     log_fish(s, np, "spawn");
+}
+
+bool aqua_scene_catch(aqua_scene_t *s, int idx)
+{
+    if (idx < 0 || idx >= s->nfish) {
+        return false;
+    }
+    const int kind = s->fish[idx].kind;
+
+    /* 从鱼群里摘掉这一条：后面的整体前移，nfish 减一。
+     * 调用方（钓鱼层）必须同时把 hooked 置 -1 —— 下标已经变了。 */
+    s->fish[idx].in_hand = 0;
+    for (int i = idx; i + 1 < s->nfish; i++) {
+        s->fish[i] = s->fish[i + 1];
+    }
+    s->nfish--;
+
+    if (kind >= 0 && kind < AQUA_MAX_KINDS && s->nret < AQUA_MAX_FISH) {
+        const int8_t side = randf(s) > 0.5f ? 1 : -1;
+        s->ret[s->nret].kind = (int8_t)kind;
+        s->ret[s->nret].side = side;
+        s->ret[s->nret].at = s->time + AQUA_RETURN_DELAY;
+        s->nret++;
+        ESP_LOGI(TAG, "catch idx=%d kind=%d -> n=%d, back in %.0fs (%s edge)",
+                 idx, kind, s->nfish, AQUA_RETURN_DELAY, side > 0 ? "left" : "right");
+    } else {
+        ESP_LOGW(TAG, "catch idx=%d kind=%d -> n=%d, no return slot",
+                 idx, kind, s->nfish);
+    }
+    return true;
 }
 
 bool aqua_scene_init(aqua_scene_t *s, aqua_style_t style)
@@ -570,11 +622,56 @@ bool aqua_scene_init(aqua_scene_t *s, aqua_style_t style)
     return true;
 }
 
+/* 等待中的鱼到点了就从屏幕边缘游回来。
+ * 到点时如果那种鱼已经被面板取消选中，就直接作废（保持「选中即出现」的规则）。 */
+static void returns_step(aqua_scene_t *s)
+{
+    for (int i = 0; i < s->nret;) {
+        if (s->time < s->ret[i].at) {
+            i++;
+            continue;
+        }
+        const int kind = s->ret[i].kind;
+        const int8_t side = s->ret[i].side;
+        s->ret[i] = s->ret[s->nret - 1];   /* 队尾补位，不搬整段 */
+        s->nret--;
+
+        if (kind < 0 || kind >= AQUA_MAX_KINDS || !s->params.on[kind]) {
+            ESP_LOGI(TAG, "return kind=%d dropped (unselected)", kind);
+            continue;
+        }
+        if (s->nfish >= AQUA_MAX_FISH) {
+            ESP_LOGW(TAG, "return kind=%d dropped (tank full)", kind);
+            continue;
+        }
+        fish_spawn_edge(s, &s->fish[s->nfish], kind, side);
+        s->nfish++;
+        ESP_LOGI(TAG, "return kind=%d from %s n=%d (%.0f,%.0f)", kind,
+                 side > 0 ? "left" : "right", s->nfish,
+                 s->fish[s->nfish - 1].x, s->fish[s->nfish - 1].y);
+    }
+}
+
+/* 面板改了选中鱼种：等待回来的鱼如果已经被取消选中，就不该再回来 */
+static void returns_prune(aqua_scene_t *s)
+{
+    int w = 0;
+    for (int i = 0; i < s->nret; i++) {
+        const int k = s->ret[i].kind;
+        if (k >= 0 && k < AQUA_MAX_KINDS && s->params.on[k]) {
+            s->ret[w++] = s->ret[i];
+        }
+    }
+    s->nret = w;
+}
+
 /* 参数改了之后就地生效：重排鱼群 + 重画背景，不重建整个场景 */
 void aqua_scene_apply(aqua_scene_t *s)
 {
     uint8_t pool[AQUA_MAX_KINDS];
     const int np = build_pool(&s->params, s->style, pool);
+
+    returns_prune(s);
 
     /* 就地改，不整缸重生：整缸重生会把所有鱼瞬移到新的随机位置——
      * 面板上每点一下格子，整缸鱼就集体跳一次，比"选错鱼"更刺眼。 */
@@ -585,7 +682,11 @@ void aqua_scene_apply(aqua_scene_t *s)
         }
     }
 
-    int n = count_for_pool(&s->params, np);
+    /* 等着游回来的鱼也占着缸里的"名额"：面板改参数时不能把它们立刻补回来 */
+    int n = count_for_pool(&s->params, np) - s->nret;
+    if (n < 0) {
+        n = 0;
+    }
     while (s->nfish < n) {
         fish_init(s, &s->fish[s->nfish], pool[s->nfish % np]);
         s->nfish++;
@@ -690,6 +791,11 @@ void aqua_scene_step(aqua_scene_t *s, float dt)
     }
     s->time += dt;
     s->fullness = fmaxf(0.0f, s->fullness - dt * 0.0045f);
+
+    /* 被钓走的鱼到点从屏幕边缘游回来（和上游一致） */
+    if (s->nret > 0) {
+        returns_step(s);
+    }
 
     /* 自动投喂：0=关，1/2/3 = 30/90/300 秒一把；钓鱼时停（饵会被鱼抢走，且和鱼钩抢目标） */
     if (s->params.feed > 0 && s->params.fishing == 0) {
@@ -822,12 +928,19 @@ void aqua_scene_step(aqua_scene_t *s, float dt)
         f->x += f->vx * dt;
         f->y += f->vy * dt;
 
-        /* 椭圆边界反弹 */
+        /* 椭圆边界反弹。刚游回来的鱼还在屏幕外，这一帧 rr 必然 >1，
+         * 弹一下就会被弹回屏幕外 —— 所以它先只做"进场判定"。 */
         const float cx = 180.0f, cy = 182.0f, rx = 152.0f, ry = 126.0f;
         float ex = (f->x - cx) / rx;
         float ey = (f->y - cy) / ry;
         float rr = ex * ex + ey * ey;
-        if (rr > 1.0f) {
+        if (f->entering) {
+            if (rr < 0.90f) {
+                f->entering = 0;        /* 已进到可游动区，恢复正常巡游 */
+                f->retarget = 0.0f;
+                ESP_LOGI(TAG, "enter done kind=%d at (%.0f,%.0f)", f->kind, f->x, f->y);
+            }
+        } else if (rr > 1.0f) {
             float k = 1.0f / sqrtf(rr);
             f->x = cx + (f->x - cx) * k;
             f->y = cy + (f->y - cy) * k;

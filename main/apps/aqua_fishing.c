@@ -11,13 +11,13 @@
  * aqua_fishing.c —— 钓鱼小游戏
  *
  * 上游 fishing.lua 的核心是「单键 + 六个阶段」，这里一一对应：
- *   idle → cast(0.70s) → wait → hooked(窗口 0.56/1.0/1.5s) → lift(1.10s) → 落回
+ *   idle → cast(0.70s) → wait → hooked(窗口 0.56/1.0/1.5s) → lift(1.10s) → 鱼离缸
  * 任何阶段点一下都能收线；窗口内点一下是提竿。
  *
  * 移植时的三处改动：
- *   1. 钓到的鱼不消失：计完数从空中落回水面（drop 0.55s），继续在缸里游。
- *      上游是移除鱼并在 15s 后从屏幕边缘游回，这里改成"原地放回"，
- *      因为本工程的鱼群是按选中鱼种确定的，移除会破坏"选中即出现"的规则。
+ *   1. 钓到的鱼计完数就从缸里移走，30s 后从屏幕左右某一侧游回来
+ *      （上游是移除 + 15s 后从边缘游回；这里把 15s 放宽到 30s，
+ *      并保证面板上重新勾选该鱼种时它不会"凭空消失"）。
  *   2. 坐标重排到 360 圆屏：竿柄 (65,118)、竿长 112~132、主线 76~116，
  *      饵落点 124..192 × 139..165，全部在半径 180 的圆内。
  *   3. 鱼在空中会按比例缩小（aqua_blit_scaled 最近邻），上游是 1→0.12。
@@ -56,8 +56,8 @@ static const char *TAG = "aqua_fishing";
 #define T_REEL       0.38f
 #define T_RISE       0.48f
 #define T_FLY        0.62f
-#define T_DROP       0.55f
 #define T_SPLASH     0.55f
+#define T_PULSE      0.80f      /* 计数板"钓到一条"的闪光时长 */
 
 typedef struct {
     float window;      /* 提竿窗口 */
@@ -214,7 +214,6 @@ const char *aqua_fishing_phase_name(aqua_fishing_phase_t p)
     case AQUA_FISHING_EMPTY:  return "empty";
     case AQUA_FISHING_REEL:   return "reel";
     case AQUA_FISHING_LIFT:   return "lift";
-    case AQUA_FISHING_DROP:   return "drop";
     default:                  return "?";
     }
 }
@@ -316,7 +315,6 @@ static void bait_pos(const aqua_fishing_t *g, const aqua_scene_t *s, float *bx, 
         break;
     }
     case AQUA_FISHING_LIFT:
-    case AQUA_FISHING_DROP:
         *bx = g->from_x;
         *by = g->from_y;
         break;
@@ -368,27 +366,18 @@ void aqua_fishing_init(aqua_fishing_t *g, aqua_scene_t *s, int tier)
     g->last_lure = -1;
     g->hooked = -1;
     g->splash_t = -1.0f;
+    g->pulse_t = -1.0f;
     count_load(g);
     g->phase = g->tier ? AQUA_FISHING_IDLE : AQUA_FISHING_OFF;
     g->t0 = s->time;
     ESP_LOGI(TAG, "init tier=%d count=%d", g->tier, g->count);
 }
 
-static void unhook(aqua_fishing_t *g, aqua_scene_t *s, bool reposition)
+/* 取消这一竿（切档位/改参数时用）：只把鱼交还给场景，不搬运位置 */
+static void unhook(aqua_fishing_t *g, aqua_scene_t *s)
 {
     if (g->hooked >= 0 && g->hooked < s->nfish) {
-        aqua_fish_t *f = &s->fish[g->hooked];
-        f->in_hand = 0;
-        if (reposition) {
-            f->x = g->drop_x;
-            f->y = s->surface_y + 14.0f;
-            f->vx = f->facing * 12.0f;
-            f->vy = 30.0f;
-            f->retarget = 0.0f;      /* 下一帧自己挑巡游目标 */
-            f->food = -1;
-            ESP_LOGI(TAG, "release fish=%d at (%.0f,%.0f) nfish=%d", g->hooked,
-                     f->x, f->y, s->nfish);
-        }
+        s->fish[g->hooked].in_hand = 0;
     }
     g->hooked = -1;
 }
@@ -397,7 +386,7 @@ void aqua_fishing_set_tier(aqua_fishing_t *g, aqua_scene_t *s, int tier)
 {
     tier = tier < 0 ? 0 : (tier > 3 ? 3 : tier);
     if (g->hooked >= 0) {
-        unhook(g, s, false);
+        unhook(g, s);
     }
     g->tier = (uint8_t)tier;
     g->lure = -1;
@@ -469,7 +458,6 @@ void aqua_fishing_press(aqua_fishing_t *g, aqua_scene_t *s)
 
     case AQUA_FISHING_REEL:
     case AQUA_FISHING_LIFT:
-    case AQUA_FISHING_DROP:
     default:
         break;      /* 收线/提竿动画中不接受新输入 */
     }
@@ -664,26 +652,22 @@ void aqua_fishing_step(aqua_fishing_t *g, aqua_scene_t *s, float dt)
             g->air_y = mixf(F_PEAK_Y, F_CNT_Y, e) - 6.0f * sinf(PI * u);
             g->air_scale = mixf(1.0f, 0.30f, e);
             if (u >= 1.0f) {
+                /* 飞进计数板就算"收进鱼篓"：从缸里摘掉这条鱼，
+                 * AQUA_RETURN_DELAY 秒后它会从屏幕边缘游回来（同上游）。 */
+                const int idx = g->hooked;
+                const int kind = (idx >= 0 && idx < s->nfish) ? s->fish[idx].kind : -1;
                 g->count++;
                 count_save(g);
-                g->drop_x = clampf(g->from_x, 96.0f, 264.0f);
-                enter(g, s, AQUA_FISHING_DROP);
-                ESP_LOGI(TAG, "caught #%d, drop back at %.0f", g->count, g->drop_x);
+                g->pulse_t = s->time;
+                g->hooked = -1;
+                g->lure = -1;
+                g->last_lure = -1;
+                g->nibble = 0.0f;
+                aqua_scene_catch(s, idx);
+                enter(g, s, AQUA_FISHING_IDLE);
+                ESP_LOGI(TAG, "caught #%d kind=%d -> out of tank (n=%d)", g->count, kind,
+                         s->nfish);
             }
-        }
-        break;
-    }
-
-    case AQUA_FISHING_DROP: {
-        float u = clampf(elapsed(g, s) / T_DROP, 0.0f, 1.0f);
-        g->air_x = mixf(F_CNT_X, g->drop_x, easef(u));
-        g->air_y = mixf(F_CNT_Y, s->surface_y + 8.0f, u * u);   /* 越来越快 */
-        g->air_scale = mixf(0.30f, 1.0f, easef(u));
-        if (u >= 1.0f) {
-            g->splash_t = s->time;
-            g->splash_x = g->drop_x;
-            unhook(g, s, true);          /* 鱼放回缸里，继续游 */
-            enter(g, s, AQUA_FISHING_IDLE);
         }
         break;
     }
@@ -826,7 +810,7 @@ static void draw_splash(uint16_t *fb, const aqua_fishing_t *g, const aqua_scene_
     }
 }
 
-static void draw_counter(uint16_t *fb, const aqua_fishing_t *g)
+static void draw_counter(uint16_t *fb, const aqua_fishing_t *g, const aqua_scene_t *s)
 {
     const uint16_t icon = to_fb(c565(196, 236, 236));
     /* 小鱼图标（三角 + 尾），位置跟 F_CNT_X 对齐 */
@@ -836,6 +820,18 @@ static void draw_counter(uint16_t *fb, const aqua_fishing_t *g)
     draw_line(fb, 242, 44, 248, 40, icon, 1);
     draw_line(fb, 242, 44, 248, 48, icon, 1);
     draw_number(fb, 254, 36, g->count, to_fb(c565(232, 248, 240)));
+
+    /* 刚钓上一条：计数板外扩一圈光晕（鱼已经飞进板里消失了，
+     * 没有这圈反馈会让人以为鱼"半路丢了"） */
+    if (g->pulse_t >= 0.0f) {
+        const float age = s->time - g->pulse_t;
+        if (age >= 0.0f && age < T_PULSE) {
+            const float u = age / T_PULSE;
+            const uint16_t c = to_fb(c565(200, 245, 235));
+            draw_ring(fb, F_CNT_X, F_CNT_Y, 9.0f + 26.0f * u, 7.0f + 18.0f * u, c,
+                      u > 0.45f ? 3 : 1);
+        }
+    }
 }
 
 void aqua_fishing_draw(const aqua_fishing_t *g, const aqua_scene_t *s, uint16_t *fb)
@@ -851,8 +847,8 @@ void aqua_fishing_draw(const aqua_fishing_t *g, const aqua_scene_t *s, uint16_t 
 
     draw_rod(fb, g, s);
 
-    /* 线 + 饵：提竿/落回阶段饵已经不在水里了 */
-    if (g->phase != AQUA_FISHING_LIFT && g->phase != AQUA_FISHING_DROP) {
+    /* 线 + 饵：提竿阶段饵已经不在水里了 */
+    if (g->phase != AQUA_FISHING_LIFT) {
         float bow = clampf((by - ty) * (0.10f * g->swing + 0.02f * g->swing_v), -12.0f, 12.0f);
         draw_string_line(fb, tx, ty, bx, by, bow);
         draw_bait(fb, bx, by, tug);
@@ -874,8 +870,8 @@ void aqua_fishing_draw(const aqua_fishing_t *g, const aqua_scene_t *s, uint16_t 
         draw_crumbs(fb, bx, by, elapsed(g, s), f->facing);
     }
 
-    /* 空中的鱼（提竿飞出 / 落回） */
-    if ((g->phase == AQUA_FISHING_LIFT || g->phase == AQUA_FISHING_DROP) &&
+    /* 空中的鱼（提竿后飞向计数板） */
+    if (g->phase == AQUA_FISHING_LIFT &&
         g->hooked >= 0 && g->hooked < s->nfish) {
         const aqua_fish_t *f = &s->fish[g->hooked];
         const aqua_spr_t *sp = NULL;
@@ -888,5 +884,5 @@ void aqua_fishing_draw(const aqua_fishing_t *g, const aqua_scene_t *s, uint16_t 
     }
 
     draw_splash(fb, g, s);
-    draw_counter(fb, g);
+    draw_counter(fb, g, s);
 }

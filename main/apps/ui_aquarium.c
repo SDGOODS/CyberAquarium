@@ -74,6 +74,8 @@ static volatile uint8_t s_req_kind_all;  /* 全部物种重新选中 */
 static volatile uint8_t s_req_panel_close; /* 关掉选鱼面板（截屏/调试用） */
 static volatile uint8_t s_req_rod;         /* 钓竿动作（合成点按会飘，留个等效入口） */
 static volatile uint8_t s_req_tier;        /* 钓鱼档位循环 0→1→2→3 */
+static volatile uint8_t s_req_catch;       /* 直接钓走 0 号鱼（自证"移缸 + 30s 归队"） */
+static volatile uint8_t s_req_wake;        /* 把等待归队的鱼立刻叫回来（跳过 30s 等待） */
 static bool        s_paused;             /* 控制中心等系统浮层盖在上面 */
 static bool        s_panel_was_open;
 
@@ -114,6 +116,10 @@ void sdgoods_console_ext_cmd(char c)
         s_req_rod = 1;
     } else if (c == 'd' || c == 'D') {
         s_req_tier = 1;
+    } else if (c == 'b' || c == 'B') {
+        s_req_catch = 1;       /* 自证：立刻钓走 0 号鱼（不用等鱼咬钩） */
+    } else if (c == 'v' || c == 'V') {
+        s_req_wake = 1;        /* 自证：把归队倒计时清零，立刻验证游回来 */
     } else if (c == 'q' || c == 'Q') {
         s_req_panel_close = 1;       /* 关面板：真实点击还没法合成，留个等效入口 */
     }
@@ -449,6 +455,26 @@ void ui_aquarium_poll(void)
 
     if (!s_ready) {
         return;
+    }
+
+    /* 串口自证：'b' 直接钓走 0 号鱼（走的是和真钓鱼完全相同的
+     * aqua_scene_catch 路径），'v' 把归队倒计时清零后看它从边缘游回来 */
+    if (s_req_catch) {
+        s_req_catch = 0;
+        if (s_scene.nfish > 0) {
+            const int kind = s_scene.fish[0].kind;
+            aqua_fishing_set_tier(&s_fishing, &s_scene, s_fishing.tier);  /* 先收竿 */
+            aqua_scene_catch(&s_scene, 0);
+            ESP_LOGI(TAG, "debug catch kind=%d n=%d pend=%d", kind, s_scene.nfish,
+                     s_scene.nret);
+        }
+    }
+    if (s_req_wake) {
+        s_req_wake = 0;
+        for (int i = 0; i < s_scene.nret; i++) {
+            s_scene.ret[i].at = s_scene.time;
+        }
+        ESP_LOGI(TAG, "debug wake %d pending", s_scene.nret);
     }
 
     const int64_t dt_us = now - s_last_frame_us;

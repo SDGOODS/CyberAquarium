@@ -15,7 +15,8 @@
  * 坐标按 360×360 圆屏重排（原版 320×240，竿柄在屏幕外）。
  *
  * 与上游的差异：
- *   · 钓到的鱼**不消失**，计完数从空中落回水面，继续在缸里游（数量不变）
+ *   · 钓到的鱼**会被从缸里移走**（和上游一致），30 秒后从屏幕左右某一侧
+ *     游回来；上游是 15 秒，这里放宽到 30 秒（圆屏小缸，离开太久会显得空）
  *   · 用"最近格心"式的几何约束把竿/线/饵收进圆屏安全区
  *   · 不画竿的分段渐变，改成 3 段明暗（360 屏上 1px 色差看不出来）
  */
@@ -34,8 +35,7 @@ typedef enum {
     AQUA_FISHING_HOOKED,    /* 鱼咬住了，等玩家提竿（限时） */
     AQUA_FISHING_EMPTY,     /* 窗口过了，鱼跑了，饵还在 */
     AQUA_FISHING_REEL,      /* 收线 */
-    AQUA_FISHING_LIFT,      /* 鱼被拉出水面 → 飞向顶部计数板 */
-    AQUA_FISHING_DROP,      /* 计数完，鱼落回水面 */
+    AQUA_FISHING_LIFT,      /* 鱼被拉出水面 → 飞向顶部计数板，到板上后鱼离缸 */
 } aqua_fishing_phase_t;
 
 typedef struct {
@@ -64,7 +64,7 @@ typedef struct {
 
     float   splash_t;      /* 水花起点，<0 表示没有 */
     float   splash_x;
-    float   drop_x;        /* 鱼落回水面的 x */
+    float   pulse_t;       /* 计数板闪光起点，<0 = 没有；钓上一条时点一下 */
 
     uint32_t rng;
 } aqua_fishing_t;

@@ -25,6 +25,7 @@
 #define AQUA_MAX_FOOD 28
 #define AQUA_STYLES   4
 #define AQUA_MAX_KINDS 13      /* 四种画风里最多的物种数（REEF 13 种） */
+#define AQUA_RETURN_DELAY 30.0f /* 钓走的鱼多久之后从屏幕边缘游回来（秒） */
 
 typedef enum {
     AQUA_LINE = 0,     /* 字符画线条 */
@@ -64,7 +65,17 @@ typedef struct {
     float eat_flash;    /* 刚吃完的发光计时 */
     uint8_t in_hand;    /* 1 = 钓鱼中被"接管"：位置由 aqua_fishing 决定，
                          * 巡游/避让/绘制全部跳过（否则会被自己的转向逻辑拽走） */
+    uint8_t entering;   /* 1 = 刚从屏幕外游进来：还没进到可游动的椭圆里，
+                         * 这期间不做边界反弹（否则会被弹回屏幕外） */
 } aqua_fish_t;
+
+/* 被钓走的鱼：记下种类和回来的时刻。到点后从左右某一侧屏幕外游进来，
+ * 和上游 fishing.lua 的行为一致（上游是 15s，这里放宽到 30s）。 */
+typedef struct {
+    int8_t kind;        /* 物种下标 */
+    int8_t side;        /* +1 = 从左边缘游进来 / -1 = 从右边缘 */
+    float  at;          /* 回来时刻（场景时间） */
+} aqua_return_t;
 
 typedef struct {
     float x, y, vy, sway;
@@ -93,6 +104,8 @@ typedef struct {
     float        last_feed;     /* 上次投喂时刻 */
     float        feed_x;        /* 最近一次投喂落点（画涟漪用） */
     float        fullness;      /* 0 饿 .. 1 饱 */
+    aqua_return_t ret[AQUA_MAX_FISH];  /* 被钓走、等待游回来的鱼 */
+    int          nret;
 } aqua_scene_t;
 
 /* 初始化/切换风格：重建鱼群、背景。返回 false 表示资源缺失。 */
@@ -109,6 +122,11 @@ void aqua_scene_draw(aqua_scene_t *s, uint16_t *fb);
 
 /* 在 (x,y) 撒一把饵（屏幕坐标）。返回实际落下的颗粒数。 */
 int  aqua_scene_feed(aqua_scene_t *s, int x, int y);
+
+/* 钓走第 idx 条鱼：立刻从鱼群里移除（整缸少一条），并记下
+ * AQUA_RETURN_DELAY 秒之后从左右某一侧的屏幕外游回来。
+ * 返回 false = 下标无效。调用后鱼的下标会前移，钓鱼层必须把 hooked 置 -1。 */
+bool aqua_scene_catch(aqua_scene_t *s, int idx);
 
 /* 风格中文名 / 英文名 */
 const char *aqua_style_name_cn(aqua_style_t st);
