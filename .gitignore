@@ -28,6 +28,9 @@ managed_components/
 # ---- 打包产物（由 tools/pack_app.py 导出；*.bin 已在上方被排除） ----
 dist/
 
+# ---- 发布交付目录（app.bin + 截图 + 信息草稿，交用户手动上传，不进仓库） ----
+release/
+
 # ---- Python ----
 __pycache__/
 *.py[cod]
